@@ -29,8 +29,9 @@ impl TargetWriter {
                 Err(e) => Err(e.into_error()),
             },
             Self::Bytes(data) => Ok(data.into_inner().freeze()),
-            Self::BoundedBytes { writer, .. } => Ok(writer.into_inner().freeze()),
-            Self::SpillableBytes { writer, .. } => Ok(writer.into_inner().freeze()),
+            Self::BoundedBytes { writer, .. } | Self::SpillableBytes { writer, .. } => {
+                Ok(writer.into_inner().freeze())
+            }
         }
     }
 }
@@ -71,9 +72,9 @@ impl std::io::Write for TargetWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::File(writer) => writer.flush(),
-            Self::Bytes(writer) => writer.flush(),
-            Self::BoundedBytes { writer, .. } => writer.flush(),
-            Self::SpillableBytes { writer, .. } => writer.flush(),
+            Self::Bytes(writer)
+            | Self::BoundedBytes { writer, .. }
+            | Self::SpillableBytes { writer, .. } => writer.flush(),
         }
     }
 }

@@ -30,6 +30,10 @@ where
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "owner-only key files need OpenOptions::mode before creation"
+)]
 pub fn save_secret_json_to_file<T, P>(value: T, path: P) -> Result<()>
 where
     T: Serialize,
