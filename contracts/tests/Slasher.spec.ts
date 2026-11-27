@@ -1,4 +1,5 @@
 import assert from "assert";
+import { createHash } from "crypto";
 import { compile } from "@ton/blueprint";
 import {
   address,
@@ -252,6 +253,159 @@ describe("Slasher", () => {
       assert(error instanceof EmulationError);
       expect(error.exitCode).toBe(100);
     }
+  });
+
+  it("accepts a maximum-validator batch within external gas limits", async () => {
+    const maxValidators = 1000;
+    const maxBatchSize = 255;
+    const mcSeqno = 1000;
+    const params = new ConfigParams(config);
+    params.setRaw(
+      PARAM_IDX_SLASHER_PARAMS,
+      beginCell().store(storeSlasherParams({
+        address: SLASHER_ADDR.hash,
+        blocksBatchSize: maxBatchSize,
+      })).endCell(),
+    );
+    const vset = await makeStubValidatorSet({
+      utimeSince: 0,
+      utimeUntil: 1 << 30,
+      validatorCount: maxValidators,
+    });
+    vset.validators.set(0, {
+      pubkey: bufferToBigInt(keypair.publicKey),
+      weight: 1n,
+      adnlAddr: null,
+    });
+    params.setCurrentVset(vset);
+    blockchain.setConfig(params.toCell());
+    blockchain.now = 10_000_000;
+    blockchain.prevBlocks = {
+      lastMcBlocks: [{
+        workchain: -1,
+        shard: 1n << 63n,
+        seqno: mcSeqno,
+        rootHash: Buffer.alloc(32),
+        fileHash: Buffer.alloc(32),
+      }],
+      prevKeyBlock: {
+        workchain: -1,
+        shard: 1n << 63n,
+        seqno: 0,
+        rootHash: Buffer.alloc(32),
+        fileHash: Buffer.alloc(32),
+      },
+    };
+
+    const tick = await slasher.runTickTock("tick");
+    assert(tick.description.type === "tick-tock");
+    assert(tick.description.computePhase.type === "vm");
+    console.log(`K1 gas slasher tick 1000 validators: ${tick.description.computePhase.gasUsed}`);
+    expect(tick.description.aborted).toBe(false);
+
+    const history = Dictionary.empty(
+      Dictionary.Keys.Uint(16),
+      Dictionary.Values.BitString(maxBatchSize * 2),
+    );
+    for (let idx = 0; idx < maxValidators; idx++) {
+      history.set(idx, new BitString(Buffer.alloc(64), 0, maxBatchSize * 2));
+    }
+    const batch = beginCell()
+      .storeUint(mcSeqno - maxBatchSize, 32)
+      .storeBits(new BitString(Buffer.alloc(32), 0, maxBatchSize))
+      .storeRef(beginCell().storeDictDirect(history).endCell())
+      .endCell();
+    const toSign = beginCell()
+      .storeUint(blockchain.now + 60, 32)
+      .storeUint(SLASHER_OP_SEND_BLOCKS_BATCH, 32)
+      .storeBuffer(params.getCurrentVsetHash()!)
+      .storeUint(0, 16)
+      .storeRef(batch)
+      .endCell();
+    const body = beginCell()
+      .storeBuffer(sign(toSign.hash(), keypair.secretKey))
+      .storeSlice(toSign.asSlice())
+      .endCell();
+    const tx = await slasher.receiveMessage({
+      info: { type: "external-in", dest: SLASHER_ADDR, importFee: 0n },
+      body,
+    });
+    assert(tx.description.type === "generic");
+    assert(tx.description.computePhase.type === "vm");
+    console.log(`K1 gas slasher batch 1000 validators, 255 blocks: ${tx.description.computePhase.gasUsed}`);
+    expect(tx.description.aborted).toBe(false);
+    const state = slasher.accountState;
+    assert(state?.type === "active");
+    expect(loadSlasherData(state.state.data!.asSlice())
+      .sentBatches.get(0)?.minSeqno).toBe(mcSeqno);
+  });
+
+  it("rejects a forged batch from a zero-key validator", async () => {
+    const params = new ConfigParams(config);
+    const vset = await makeStubValidatorSet({
+      utimeSince: 0,
+      utimeUntil: 1 << 30,
+      validatorCount: 13,
+    });
+    vset.validators.set(0, { pubkey: 0n, weight: 1n, adnlAddr: null });
+    params.setCurrentVset(vset);
+    blockchain.setConfig(params.toCell());
+    blockchain.now = 10_000_000;
+    blockchain.prevBlocks = {
+      lastMcBlocks: [{
+        workchain: -1,
+        shard: 1n << 63n,
+        seqno: FIRST_MC_SEQNO,
+        rootHash: Buffer.alloc(32),
+        fileHash: Buffer.alloc(32),
+      }],
+      prevKeyBlock: {
+        workchain: -1,
+        shard: 1n << 63n,
+        seqno: 0,
+        rootHash: Buffer.alloc(32),
+        fileHash: Buffer.alloc(32),
+      },
+    };
+    await slasher.runTickTock("tick");
+
+    const state = slasher.accountState;
+    assert(state?.type === "active");
+    expect(loadSlasherData(state.state.data!.asSlice()).sentBatches.get(0)).toBeUndefined();
+
+    const r = Buffer.concat([Buffer.from([1]), Buffer.alloc(31)]);
+    const groupOrder = (1n << 252n) + 27742317777372353535851937790883648493n;
+    let toSign: Cell | undefined;
+    for (let nonce = 0; nonce < 100; nonce++) {
+      const candidate = beginCell()
+        .storeUint(blockchain.now + 60 + nonce, 32)
+        .storeUint(SLASHER_OP_SEND_BLOCKS_BATCH, 32)
+        .storeBuffer(params.getCurrentVsetHash()!)
+        .storeUint(0, 16)
+        .storeRef(SAMPLE_BLOCKS_BATCH)
+        .endCell();
+      const challenge = createHash("sha512")
+        .update(r)
+        .update(Buffer.alloc(32))
+        .update(candidate.hash())
+        .digest();
+      const challengeInt = BigInt(
+        "0x" + Buffer.from(challenge).reverse().toString("hex"),
+      ) % groupOrder;
+      if (challengeInt % 4n === 0n) {
+        toSign = candidate;
+        break;
+      }
+    }
+    expect(toSign).toBeDefined();
+    const body = beginCell()
+      .storeBuffer(Buffer.concat([r, Buffer.alloc(32)]))
+      .storeSlice(toSign!.asSlice())
+      .endCell();
+    await expect(slasher.receiveMessage({
+      info: { type: "external-in", dest: SLASHER_ADDR, importFee: 0n },
+      body,
+    })).rejects.toMatchObject({ exitCode: 50 } satisfies Partial<EmulationError>);
   });
 });
 

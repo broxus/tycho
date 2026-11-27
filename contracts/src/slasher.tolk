@@ -91,11 +91,11 @@ fun onRunTickTock(_isTock: bool) {
         val (validatorIdx, cs, found) = vset.list.uDictGetNext(16, iterNext);
         if (found) {
             iterNext = validatorIdx!;
-            val state = ValidatorState {
-                pubkey: ValidatorDescr.readPubkeyOnly(cs!),
-                minSeqno: 0,
-            };
-            sentBatches.uDictSetBuilder(16, validatorIdx!, state.toBuilder());
+            val pubkey = ValidatorDescr.readPubkeyOnly(cs!);
+            if (pubkey != 0) {
+                val state = ValidatorState { pubkey, minSeqno: 0 };
+                sentBatches.uDictSetBuilder(16, validatorIdx!, state.toBuilder());
+            }
         }
     } while (found && validatorIdx! < lastValidatorIdx);
 
@@ -151,6 +151,7 @@ fun handleBlocksBatchMessage(
     val (validatorCs, validatorFound) = data.sentBatches.uDictGet(16, validatorIdx);
     assert(validatorFound, ERROR_VALIDATOR_NOT_FOUND);
     var validatorState = ValidatorState.fromSlice(validatorCs!);
+    assert(validatorState.pubkey != 0, ERROR_INVALID_SIGNATURE);
     assert(isSignatureValid(toSign.hash(), signature, validatorState.pubkey), ERROR_INVALID_SIGNATURE);
 
     val batchSize = loadSlasherParams().blocksBatchSize;
