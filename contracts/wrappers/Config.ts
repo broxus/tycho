@@ -58,6 +58,7 @@ export function storeConfigData(src: ConfigData): (builder: Builder) => void {
 export type ConfigProposal = {
   /// Unix timestamp when the proposal expires.
   expireAt: number;
+  instanceId: bigint;
   /// Info about the updated config parameter.
   content: ConfigProposalContent;
   /// Whether updated parameter was considered critical at the
@@ -88,11 +89,13 @@ export function loadConfigProposal(cs: Slice): ConfigProposal {
   }
 
   const expireAt = cs.loadUint(32);
+  const instanceId = cs.loadUintBig(64);
   const contentCs = cs.loadRef().asSlice();
   const content = loadConfigProposalContent(contentCs);
   contentCs.endParse();
   return {
     expireAt,
+    instanceId,
     content,
     isCritical: cs.loadBoolean(),
     voters: cs.loadDict(Dictionary.Keys.Uint(16), ConfigProposalVoteValue),
@@ -111,6 +114,7 @@ export function storeConfigProposal(
     builder
       .storeUint(CONFIG_PROPOSAL_TAG, 8)
       .storeUint(src.expireAt, 32)
+      .storeUint(src.instanceId, 64)
       .storeRef(
         beginCell().store(storeConfigProposalContent(src.content)).endCell()
       )
@@ -317,6 +321,7 @@ export class Config implements Contract {
 
 export type ParsedConfigProposal = {
   expireAt: number;
+  instanceId: bigint;
   isCritical: boolean;
   content: ConfigProposalContent;
   vsetId: bigint;
@@ -329,10 +334,12 @@ export type ParsedConfigProposal = {
 
 function readProposal(reader: TupleReader): ParsedConfigProposal {
   const expireAt = reader.readNumber();
+  const instanceId = reader.readBigNumber();
   const isCritical = reader.readBoolean();
   const content = reader.readTuple();
   return {
     expireAt,
+    instanceId,
     isCritical,
     content: {
       paramIdx: content.readNumber(),

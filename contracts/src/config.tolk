@@ -80,6 +80,8 @@ fun Storage.save(self) {
 struct (0xce) ConfigProposal {
     /// Unix timestamp when the proposal expires.
     expireAt: uint32
+    /// Logical time of creation, unique for each proposal instance.
+    instanceId: uint64
     /// Info about the updated config parameter.
     content: Cell<ConfigProposalContent>
     /// Whether updated parameter was considered critical at the
@@ -819,6 +821,7 @@ fun registerVotingProposal(ttl: int, rawContent: cell, isCritical: bool, msgValu
         // Create new proposal.
         val content = ConfigProposal {
             expireAt,
+            instanceId: blockchain.logicalTime(),
             content: rawContent as Cell<ConfigProposalContent>,
             isCritical,
             voters: null,
@@ -846,12 +849,20 @@ fun processVoteForProposal(sender: address, queryId: int, body: slice) {
     val signature = body.loadBits(512);
     val signed = SignedProposalVote.fromSlice(body);
 
+    var data = lazy Storage.load();
+    val (proposalCs, found) = data.proposals.uDictGet(PROPOSALS_KEY_LEN, signed.proposalHash);
+    assert(found, 35);
+    val proposal = ConfigProposal.fromSlice(proposalCs!);
+    assert(proposal.expireAt > blockchain.now(), 35);
+
     val currentVsetId = CurrentVset.load().vset.hash();
     val signedCs = beginCell()
         .storeUint(SIGNED_PROPOSAL_VOTE_TAG, 32)
         .storeUint(signed.validatorIdx, 16)
         .storeUint(signed.proposalHash, 256)
         .storeUint(currentVsetId, 256)
+        .storeUint(proposal.instanceId, 64)
+        .storeUint(proposal.expireAt, 32)
         .endCell()
         .beginParse();
 
@@ -862,7 +873,6 @@ fun processVoteForProposal(sender: address, queryId: int, body: slice) {
     assert(isSliceSignatureValid(signedCs, signature, validator.pubkey), 34);
 
     // Handle vote.
-    var data = lazy Storage.load();
     val status = proceedRegisterVote(
         mutate data,
         signed.proposalHash,
@@ -902,6 +912,7 @@ fun proposalToTuple(cs: slice) {
     val content = proposal.content.load();
     return [
         proposal.expireAt,
+        proposal.instanceId,
         proposal.isCritical,
         [content.paramIdx, content.paramValue, content.prevParamValueHash] as tuple,
         proposal.vsetId,

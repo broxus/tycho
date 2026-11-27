@@ -159,6 +159,7 @@ describe("Config", () => {
     for (let i = 0; i < 1000; i++) {
       data.proposals.set(((1n << 256n) * BigInt(i)) / 1000n, {
         expireAt: 1000,
+        instanceId: BigInt(i + 1),
         content: {
           paramIdx: 101,
           paramValue: beginCell().storeUint(i, 16).endCell(),

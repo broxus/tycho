@@ -74,6 +74,8 @@ type ValidatorRound = {
   cell: Cell;
 };
 
+const voteDomains = new Map<string, { instanceId: bigint; expireAt: number }>();
+
 describe("Config P7 governance regression harness", () => {
   let code: Cell;
   let executor: TychoExecutor;
@@ -90,6 +92,7 @@ describe("Config P7 governance regression harness", () => {
   });
 
   beforeEach(async () => {
+    voteDomains.clear();
     queryId = 1;
     masterKey = makeKeyPair(240);
     initialRound = makeValidatorRound(1, 1, 10_000);
@@ -296,11 +299,7 @@ describe("Config P7 governance regression harness", () => {
     for (let nonce = 0; nonce < 20; nonce++) {
       const proposal = await createProposal({ paramIdx: 101,
         paramValue: beginCell().storeUint(nonce, 8).endCell(), isCritical: false });
-      const signedData = Buffer.alloc(70);
-      signedData.writeUInt32BE(SIGNED_PROPOSAL_VOTE_TAG, 0);
-      signedData.writeUInt16BE(0, 4);
-      proposal.hash.copy(signedData, 6);
-      zeroKeyRound.cell.hash().copy(signedData, 38);
+      const signedData = makeSignedVoteData(0, proposal.hash, zeroKeyRound.cell.hash());
       const challenge = createHash("sha512").update(r)
         .update(Buffer.alloc(32)).update(signedData).digest();
       const challengeInt = BigInt("0x" + Buffer.from(challenge).reverse().toString("hex"))
@@ -544,6 +543,59 @@ describe("Config P7 governance regression harness", () => {
     }
   });
 
+  it("rejects a replayed special-proposal vote on a new same-set instance", async () => {
+    const value = beginCell().storeBuffer(makeKeyPair(244).publicKey).endCell();
+    const first = await createProposal({ paramIdx: PARAM_IDX_OWN_PUBKEY,
+      paramValue: value, isCritical: true });
+    const capturedVote = makeVoteBody(initialRound.keyPairs[0], 0,
+      first.hash, initialRound.cell.hash());
+    const data = await getters().getData();
+    const key = bufferToBigInt(first.hash);
+    const stored = data.proposals.get(key)!;
+    stored.weightRemaining = 0n;
+    stored.wins = 3;
+    data.proposals.set(key, stored);
+    await replaceConfigData(data);
+    expectNotAborted(await sendVote(capturedVote));
+    expect(await getStoredProposal(first.hash)).toBeNull();
+
+    const second = await createProposal({ paramIdx: PARAM_IDX_OWN_PUBKEY,
+      paramValue: value, isCritical: true });
+    expect(second.hash).toEqual(first.hash);
+    expect(voteDomains.get(second.hash.toString("hex"))!.instanceId)
+      .not.toBe(stored.instanceId);
+    const replay = await sendVote(capturedVote);
+    assert(replay.description.type === "generic");
+    assert(replay.description.computePhase.type === "vm");
+    expect(replay.description.computePhase.exitCode).toBe(34);
+    expect((await getStoredProposal(second.hash))!.voters.size).toBe(0);
+    expectNotAborted(await sendVote(makeVoteBody(initialRound.keyPairs[0], 0,
+      second.hash, initialRound.cell.hash())));
+  });
+
+  it("invalidates old signatures when a proposal expiry is extended", async () => {
+    const value = beginCell().storeUint(9, 8).endCell();
+    const first = await createProposal({ paramIdx: 101,
+      paramValue: value, isCritical: false });
+    const oldVote = makeVoteBody(initialRound.keyPairs[0], 0,
+      first.hash, initialRound.cell.hash());
+    const oldDomain = voteDomains.get(first.hash.toString("hex"))!;
+    blockchain.now = (blockchain.now ?? 10) + 1;
+    const renewed = await createProposal({ paramIdx: 101,
+      paramValue: value, isCritical: false });
+    expect(renewed.hash).toEqual(first.hash);
+    expect(responseTag(renewed.tx)).toBe(ANSWER_TAG_PROPOSAL_CREATED);
+    const newDomain = voteDomains.get(first.hash.toString("hex"))!;
+    expect(newDomain.instanceId).toBe(oldDomain.instanceId);
+    expect(newDomain.expireAt).toBeGreaterThan(oldDomain.expireAt);
+    const replay = await sendVote(oldVote);
+    assert(replay.description.type === "generic");
+    assert(replay.description.computePhase.type === "vm");
+    expect(replay.description.computePhase.exitCode).toBe(34);
+    expectNotAborted(await sendVote(makeVoteBody(initialRound.keyPairs[0], 0,
+      first.hash, initialRound.cell.hash())));
+  });
+
   it("restores a removed master key through a critical proposal", async () => {
     const data = await getters().getData();
     data.publicKey = 0n;
@@ -631,6 +683,13 @@ describe("Config P7 governance regression harness", () => {
       }),
     );
     expectNotAborted(tx);
+    const stored = await getStoredProposal(hash);
+    if (stored != null) {
+      voteDomains.set(hash.toString("hex"), {
+        instanceId: stored.instanceId,
+        expireAt: stored.expireAt,
+      });
+    }
     return { hash, tx };
   }
 
@@ -745,13 +804,7 @@ function makeVoteBody(
   proposalHash: Buffer,
   vsetHash: Buffer,
 ): Cell {
-  // The wire body retains the compact tagged vote while the signature domain
-  // also binds the current validator-set id reconstructed by the contract.
-  const signedData = Buffer.alloc(4 + 2 + 32 + 32);
-  signedData.writeUInt32BE(SIGNED_PROPOSAL_VOTE_TAG, 0);
-  signedData.writeUInt16BE(validatorIdx, 4);
-  proposalHash.copy(signedData, 6);
-  vsetHash.copy(signedData, 38);
+  const signedData = makeSignedVoteData(validatorIdx, proposalHash, vsetHash);
   const signature = sign(signedData, keyPair.secretKey);
 
   return beginCell()
@@ -760,6 +813,21 @@ function makeVoteBody(
     .storeBuffer(signature)
     .storeBuffer(signedData.subarray(0, 38))
     .endCell();
+}
+
+function makeSignedVoteData(
+  validatorIdx: number, proposalHash: Buffer, vsetHash: Buffer,
+): Buffer {
+  const domain = voteDomains.get(proposalHash.toString("hex"));
+  assert(domain != null);
+  const signedData = Buffer.alloc(4 + 2 + 32 + 32 + 8 + 4);
+  signedData.writeUInt32BE(SIGNED_PROPOSAL_VOTE_TAG, 0);
+  signedData.writeUInt16BE(validatorIdx, 4);
+  proposalHash.copy(signedData, 6);
+  vsetHash.copy(signedData, 38);
+  signedData.writeBigUInt64BE(domain.instanceId, 70);
+  signedData.writeUInt32BE(domain.expireAt, 78);
+  return signedData;
 }
 
 function makeKeyPair(seedByte: number): KeyPair {
