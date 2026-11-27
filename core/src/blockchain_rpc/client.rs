@@ -422,10 +422,11 @@ impl BlockchainRpcClient {
     }
 
     fn max_block_data_size(&self) -> Result<usize, Error> {
-        usize::try_from(self.inner.config.max_block_data_size.as_u64()).map_err(|_| {
-            Error::Internal(anyhow::anyhow!(
-                "configured maximum block data size does not fit this platform"
-            ))
+        usize::try_from(self.inner.config.max_block_data_size.as_u64()).map_err(|source| {
+            Error::Internal(
+                anyhow::Error::new(source)
+                    .context("configured maximum block data size does not fit this platform"),
+            )
         })
     }
 
@@ -1024,6 +1025,10 @@ pub enum DataRequirement {
     Required,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "request and size limits stay explicit"
+)]
 async fn download_block_inner(
     req: Request,
     overlay_client: PublicOverlayClient,
@@ -1273,10 +1278,7 @@ fn decode_block_chunk(
     max_block_data_size: usize,
 ) -> Result<()> {
     let result = decoder.write_chunks(compressed, |output| {
-        let new_len = decompressed
-            .len()
-            .checked_add(output.len())
-            .unwrap_or(usize::MAX);
+        let new_len = decompressed.len().saturating_add(output.len());
         if new_len > max_block_data_size {
             return std::ops::ControlFlow::Break(
                 BlockDataSizeLimitExceeded {

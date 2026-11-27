@@ -45,7 +45,7 @@ impl SubCmd {
 /// Generate a simple wallet state
 #[derive(clap::Parser)]
 struct WalletCmd {
-    /// Explicitly select the legacy EverWallet binary without in-tree source.
+    /// Explicitly select the legacy `EverWallet` binary without in-tree source.
     #[clap(long)]
     allow_legacy: bool,
 
@@ -168,7 +168,10 @@ impl GiverCmd {
 }
 
 fn require_legacy_choice(allowed: bool, binary: &str) -> Result<()> {
-    anyhow::ensure!(allowed, "{binary} has no in-tree source; pass --allow-legacy to select it");
+    anyhow::ensure!(
+        allowed,
+        "{binary} has no in-tree source; pass --allow-legacy to select it"
+    );
     Ok(())
 }
 
@@ -176,7 +179,10 @@ fn write_state(account: &HashBytes, state: &Account, binary: &str) -> Result<()>
     if let AccountState::Active(init) = &state.state
         && let Some(code) = &init.code
     {
-        eprintln!("notice: selected legacy {binary} (code root {})", code.repr_hash());
+        eprintln!(
+            "notice: selected legacy {binary} (code root {})",
+            code.repr_hash()
+        );
     }
     let res = serde_json::json!({
         "account": account.to_string(),
@@ -191,8 +197,12 @@ mod tests {
 
     #[test]
     fn legacy_account_generation_requires_opt_in() {
-        for binary in ["ever_wallet_code.boc", "safe_multisig_code.boc",
-            "setcode_multisig_code.boc", "giver_state.boc"] {
+        for binary in [
+            "ever_wallet_code.boc",
+            "safe_multisig_code.boc",
+            "setcode_multisig_code.boc",
+            "giver_state.boc",
+        ] {
             assert!(require_legacy_choice(false, binary).is_err());
             assert!(require_legacy_choice(true, binary).is_ok());
         }

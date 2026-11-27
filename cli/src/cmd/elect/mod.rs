@@ -997,10 +997,14 @@ impl Wallet {
         signature_context: SignatureContext,
         allow_legacy_wallet: bool,
     ) -> Result<Self> {
-        anyhow::ensure!(allow_legacy_wallet,
-            "EverWallet has no in-tree source; set legacy_wallet=true in elections.json or pass --allow-legacy-wallet during init");
-        eprintln!("notice: selected legacy ever_wallet_code.boc (code root {})",
-            wallet::code().repr_hash());
+        anyhow::ensure!(
+            allow_legacy_wallet,
+            "EverWallet has no in-tree source; set legacy_wallet=true in elections.json or pass --allow-legacy-wallet during init"
+        );
+        eprintln!(
+            "notice: selected legacy ever_wallet_code.boc (code root {})",
+            wallet::code().repr_hash()
+        );
         let address = wallet::compute_address(-1, &ed25519::PublicKey::from(secret));
 
         let secret = ed25519_dalek::SigningKey::from_bytes(secret.as_bytes());

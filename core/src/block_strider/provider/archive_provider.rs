@@ -108,7 +108,12 @@ impl ArchiveBlockProvider {
             };
 
             match self
-                .checked_get_entry_by_id(&info.archive, next_block_id, next_block_id, Some(block_id))
+                .checked_get_entry_by_id(
+                    &info.archive,
+                    next_block_id,
+                    next_block_id,
+                    Some(block_id),
+                )
                 .await
             {
                 Ok(block) => {

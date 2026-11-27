@@ -68,7 +68,7 @@ pub struct Cmd {
     #[clap(long, requires = "stake")]
     validator: bool,
 
-    /// Explicitly allow the legacy EverWallet binary for validator elections.
+    /// Explicitly allow the legacy `EverWallet` binary for validator elections.
     #[clap(long, requires = "validator")]
     allow_legacy_wallet: bool,
 
@@ -258,7 +258,7 @@ struct CmdInitValidator {
     #[clap(long)]
     stake: FpTokens,
 
-    /// Explicitly allow the legacy EverWallet binary for validator elections.
+    /// Explicitly allow the legacy `EverWallet` binary for validator elections.
     #[clap(long)]
     allow_legacy_wallet: bool,
 }
@@ -399,7 +399,8 @@ fn prepare_elections_config<P: AsRef<Path>>(
     }
 
     tycho_util::serde_helpers::save_secret_json_to_file(
-        ElectionsConfig::Simple(simple.clone()), path,
+        ElectionsConfig::Simple(simple.clone()),
+        path,
     )?;
 
     Ok((updated, simple))
@@ -449,14 +450,15 @@ mod tests {
         }
 
         std::fs::set_permissions(&elections_path, std::fs::Permissions::from_mode(0o644))?;
-        let (_, simple) = prepare_elections_config(
-            &elections_path, FpTokens(10_000_000_000), false,
-        )?;
+        let (_, simple) =
+            prepare_elections_config(&elections_path, FpTokens(10_000_000_000), false)?;
         assert!(!simple.legacy_wallet);
-        assert_eq!(std::fs::metadata(&elections_path)?.permissions().mode() & 0o777, 0o600);
-        let (_, simple) = prepare_elections_config(
-            &elections_path, FpTokens(10_000_000_000), true,
-        )?;
+        assert_eq!(
+            std::fs::metadata(&elections_path)?.permissions().mode() & 0o777,
+            0o600
+        );
+        let (_, simple) =
+            prepare_elections_config(&elections_path, FpTokens(10_000_000_000), true)?;
         assert!(simple.legacy_wallet);
         Ok(())
     }

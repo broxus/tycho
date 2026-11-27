@@ -154,8 +154,7 @@ impl Service<ServiceRequest> for AdversarialKeyIdService {
             };
             let response = match proof {
                 Some(proof) if !proof.is_empty() => KeyBlockProof::Found { proof },
-                None => KeyBlockProof::NotFound,
-                Some(_) => KeyBlockProof::NotFound,
+                _ => KeyBlockProof::NotFound,
             };
             return ready(Some(Response::from_tl(proto_overlay::Response::Ok(
                 response,
@@ -1212,11 +1211,6 @@ async fn run_boot_case(
         &expected_sha,
     )?;
 
-    eprintln!(
-        "P8-C021 case={name}: before={before:?}; after={after:?}; proof_requests={proof_requests}; anchors={anchors:?}; boot={}",
-        if boot_result.is_ok() { "ok" } else { "error" },
-    );
-
     Ok(BootCaseResult {
         before,
         after,
@@ -1446,6 +1440,10 @@ fn make_key_proof(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "proof fixture fields stay explicit"
+)]
 fn make_proof(
     global_id: i32,
     seqno: u32,

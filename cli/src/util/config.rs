@@ -166,6 +166,10 @@ pub struct ConfigProposal {
 }
 
 impl ConfigProposal {
+    #[expect(
+        clippy::unused_self,
+        reason = "proposal call sites use this method interface"
+    )]
     pub fn resolve_validator_idx(
         &self,
         params: &BlockchainConfigParams,

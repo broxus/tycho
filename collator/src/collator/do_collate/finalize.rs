@@ -160,6 +160,7 @@ impl ConfigAdmissionCache {
     }
 
     #[cfg(not(test))]
+    #[expect(clippy::unused_self, reason = "matches the test-only cache interface")]
     fn record_validation(&mut self, _key: (HashBytes, HashBytes)) {}
 }
 
@@ -920,7 +921,6 @@ impl Phase<FinalizeState> {
         let prev_config = &prev_state_extra.config;
         let (config, mut is_key_block) =
             admit_config(prev_config, config_params, collation_data.gen_utime);
-
 
         // 1.10. update genesis round and time from the mempool global config if present and higher
         let mut consensus_info = prev_state_extra.consensus_info;

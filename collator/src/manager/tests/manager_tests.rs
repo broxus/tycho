@@ -2273,17 +2273,17 @@ async fn test_should_not_sync_without_applied_range_after_known_sync() {
 
 #[tokio::test]
 async fn test_queue_restore_on_sync() {
-    run_queue_restore_on_sync(false, false).await;
+    Box::pin(run_queue_restore_on_sync(false, false)).await;
 }
 
 #[tokio::test]
 async fn test_queue_restore_requires_all_relevant_top_frontiers() {
-    run_queue_restore_on_sync(true, false).await;
+    Box::pin(run_queue_restore_on_sync(true, false)).await;
 }
 
 #[tokio::test]
 async fn queue_restore_after_restart_with_gc_pruned_history() {
-    run_queue_restore_on_sync(true, true).await;
+    Box::pin(run_queue_restore_on_sync(true, true)).await;
 }
 
 #[tokio::test]

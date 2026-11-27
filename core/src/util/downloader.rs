@@ -33,6 +33,10 @@ pub trait DownloaderResponseHandle: Send + 'static {
     fn reject(self);
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "download callbacks and limits stay explicit"
+)]
 pub async fn download_and_decompress<S, T, H, E, DF, DFut, PF, FF>(
     target_size: NonZeroU64,
     chunk_size: NonZeroU32,
@@ -100,9 +104,7 @@ where
 
             let outcome = zstd_decoder
                 .write_chunks(chunk.as_ref(), |output| {
-                    let new_decompressed = decompressed
-                        .checked_add(output.len() as u64)
-                        .unwrap_or(u64::MAX);
+                    let new_decompressed = decompressed.saturating_add(output.len() as u64);
                     if new_decompressed > max_download_size {
                         return std::ops::ControlFlow::Break(
                             DownloaderError::DecompressionLimitExceeded {

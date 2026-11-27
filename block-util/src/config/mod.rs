@@ -302,21 +302,20 @@ impl BlockchainConfigExt for BlockchainConfig {
                 .get::<ConfigParam5>()
                 .context("config param 5")?;
         }
-        if self.params.contains::<ConfigParam7>()? {
-            if let Some(target) = self
+        if self.params.contains::<ConfigParam7>()?
+            && let Some(target) = self
                 .params
                 .get::<ConfigParam7>()
                 .context("config param 7")?
-            {
-                for entry in target.as_dict().iter() {
-                    let (_, amount) = entry.context("config param 7")?;
-                    // A target of at most 2^128 plus one 2^64 mint per block
-                    // cannot overflow a 248-bit extra balance for over 2^180 blocks.
-                    anyhow::ensure!(
-                        amount <= tycho_types::num::VarUint248::from_words(1, 0),
-                        "config param 7: extra-currency target exceeds 2^128"
-                    );
-                }
+        {
+            for entry in target.as_dict().iter() {
+                let (_, amount) = entry.context("config param 7")?;
+                // A target of at most 2^128 plus one 2^64 mint per block
+                // cannot overflow a 248-bit extra balance for over 2^180 blocks.
+                anyhow::ensure!(
+                    amount <= tycho_types::num::VarUint248::from_words(1, 0),
+                    "config param 7: extra-currency target exceeds 2^128"
+                );
             }
         }
         if self.params.contains::<ConfigParam43>()? {

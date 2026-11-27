@@ -1212,7 +1212,7 @@ async fn masterchain_external_shared_libraries_are_skipped() -> anyhow::Result<(
         };
         let cell = CellBuilder::build_from(BaseMessage {
             info: MsgInfo::ExtIn(info.clone()),
-            init: Some(init.into()),
+            init: Some(init),
             body: CellSlice::default(),
             layout: None,
         })?;
@@ -1862,7 +1862,7 @@ async fn verify_external_block_ratio(message_count: usize) -> anyhow::Result<()>
     // This is the exact BOC that the block candidate hands to storage.
     let raw_block = finalized.block_candidate.block.as_new_archive_data()?;
     let mut compressed_block = Vec::new();
-    zstd_compress(&raw_block, &mut compressed_block, 3);
+    zstd_compress(raw_block, &mut compressed_block, 3);
     assert!(raw_block.len() > compressed_block.len() * 10);
     eprintln!(
         "trigger block count={} raw={} compressed={} ratio={:.3}",
@@ -1871,7 +1871,7 @@ async fn verify_external_block_ratio(message_count: usize) -> anyhow::Result<()>
         compressed_block.len(),
         raw_block.len() as f64 / compressed_block.len() as f64
     );
-    let stored_block = Boc::decode(&raw_block)?.parse::<Block>()?;
+    let stored_block = Boc::decode(raw_block)?.parse::<Block>()?;
     let raw_update = Boc::encode(CellBuilder::build_from(stored_block.load_state_update()?)?);
     let mut compressed_update = Vec::new();
     zstd_compress(&raw_update, &mut compressed_update, 3);
@@ -1887,7 +1887,7 @@ async fn verify_external_block_ratio(message_count: usize) -> anyhow::Result<()>
         .queue_diff_aug
         .as_new_archive_data()?;
     let mut compressed_diff = Vec::new();
-    zstd_compress(&raw_diff, &mut compressed_diff, 3);
+    zstd_compress(raw_diff, &mut compressed_diff, 3);
     eprintln!(
         "trigger queue diff count={} raw={} compressed={} ratio={:.3}",
         message_count,

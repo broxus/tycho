@@ -388,7 +388,7 @@ mod tests {
             global_id: None,
             gen_utime: source.get_gen_chain_time() + 1,
             storage,
-            output_path: Dir::new(output_dir.path().to_path_buf())?,
+            output_path: Dir::new(output_dir.path())?,
         };
         let hashes = handler.save_mc_state(&source, &shard_hashes).await?;
         let saved_id = BlockId {

@@ -1223,8 +1223,10 @@ mod tests {
 
         let now = 1_700_000_000;
         let master = ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
-        let mut genesis = ZerostateConfig::default();
-        genesis.global_id = -239;
+        let mut genesis = ZerostateConfig {
+            global_id: -239,
+            ..Default::default()
+        };
         genesis.config_public_key = Some(master.public_key);
         genesis.minter_public_key = Some(master.public_key);
         genesis.params.set_minter_address(&HashBytes([0; 32]))?;
@@ -1239,7 +1241,7 @@ mod tests {
         let state = genesis.build_masterchain_state(now)?;
         let config = state.load_custom()?.unwrap().config;
         let account_address = StdAddr::new(-1, config.address);
-        let (_, account) = state.load_accounts()?.get(&config.address)?.unwrap();
+        let (_, account) = state.load_accounts()?.get(config.address)?.unwrap();
         let context = SignatureContext {
             global_id: -239,
             capabilities: version.capabilities,
@@ -1348,7 +1350,7 @@ mod tests {
                     let elector_hash =
                         state.load_custom()?.unwrap().config.get_elector_address()?;
                     let elector_address = StdAddr::new(-1, elector_hash);
-                    let (_, elector) = state.load_accounts()?.get(&elector_hash)?.unwrap();
+                    let (_, elector) = state.load_accounts()?.get(elector_hash)?.unwrap();
                     let upgrade = output.transaction_meta.out_msgs.first().unwrap().clone();
                     let installed = Executor::new(&params, &parsed_config)
                         .begin_ordinary(&elector_address, false, upgrade, &elector)?
@@ -1373,8 +1375,10 @@ mod tests {
         let now = 1_700_000_000;
         let master = ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
         let validator = ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([1; 32]));
-        let mut genesis = ZerostateConfig::default();
-        genesis.global_id = -239;
+        let mut genesis = ZerostateConfig {
+            global_id: -239,
+            ..Default::default()
+        };
         genesis.config_public_key = Some(master.public_key);
         genesis.minter_public_key = Some(master.public_key);
         genesis.params.set_minter_address(&HashBytes([0; 32]))?;
@@ -1389,7 +1393,7 @@ mod tests {
         let state = genesis.build_masterchain_state(now)?;
         let config = state.load_custom()?.unwrap().config;
         let address = StdAddr::new(-1, config.address);
-        let (_, account) = state.load_accounts()?.get(&config.address)?.unwrap();
+        let (_, account) = state.load_accounts()?.get(config.address)?.unwrap();
         let params = ExecutorParams {
             block_unixtime: now,
             vm_modifiers: tycho_vm::BehaviourModifiers {
@@ -1542,8 +1546,10 @@ mod tests {
         let now = 1_700_000_000;
         let master = ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
         let validator = ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([1; 32]));
-        let mut genesis = ZerostateConfig::default();
-        genesis.global_id = -239;
+        let mut genesis = ZerostateConfig {
+            global_id: -239,
+            ..Default::default()
+        };
         genesis.config_public_key = Some(master.public_key);
         genesis.minter_public_key = Some(master.public_key);
         genesis.params.set_minter_address(&HashBytes([0; 32]))?;
@@ -1559,7 +1565,7 @@ mod tests {
         let config = state.load_custom()?.unwrap().config;
         let elector_hash = config.params.get::<ConfigParam1>()?.unwrap();
         let address = StdAddr::new(-1, elector_hash);
-        let (_, account) = state.load_accounts()?.get(&elector_hash)?.unwrap();
+        let (_, account) = state.load_accounts()?.get(elector_hash)?.unwrap();
         let params = ExecutorParams {
             block_unixtime: now,
             vm_modifiers: tycho_vm::BehaviourModifiers {
@@ -1797,8 +1803,10 @@ mod tests {
         let validator = ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([1; 32]));
         let slasher_hash = HashBytes([0x66; 32]);
         let address = StdAddr::new(-1, slasher_hash);
-        let mut genesis = ZerostateConfig::default();
-        genesis.global_id = -239;
+        let mut genesis = ZerostateConfig {
+            global_id: -239,
+            ..Default::default()
+        };
         genesis.config_public_key = Some(master.public_key);
         genesis.minter_public_key = Some(master.public_key);
         genesis.params.set_minter_address(&HashBytes([0; 32]))?;
@@ -1921,8 +1929,10 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let input = temp.path().join("config.json");
         let output = temp.path().join("zerostate.boc");
-        let mut config = ZerostateConfig::default();
-        config.global_id = -239;
+        let mut config = ZerostateConfig {
+            global_id: -239,
+            ..Default::default()
+        };
         config.validators = (1..=3)
             .map(|n| ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([n; 32])))
             .collect();
@@ -1939,8 +1949,10 @@ mod tests {
         );
         assert!(!output.exists());
 
-        let mut valid = ZerostateConfig::default();
-        valid.global_id = -239;
+        let mut valid = ZerostateConfig {
+            global_id: -239,
+            ..Default::default()
+        };
         valid.validators = config.validators;
         valid.config_public_key = config.config_public_key;
         valid.params.set_raw(666, Cell::default())?;
@@ -2115,26 +2127,34 @@ mod tests {
     fn validator_set_is_unique_and_roundtrips() {
         let public_key = ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
 
-        let mut duplicate = ZerostateConfig::default();
-        duplicate.validators = vec![public_key, public_key];
+        let mut duplicate = ZerostateConfig {
+            validators: vec![public_key, public_key],
+            ..Default::default()
+        };
         assert!(duplicate.prepare_config_params(1).is_err());
 
-        let mut strong = ZerostateConfig::default();
-        strong.validators = vec![public_key];
+        let mut strong = ZerostateConfig {
+            validators: vec![public_key],
+            ..Default::default()
+        };
         strong.prepare_config_params(1).unwrap();
         let parsed = strong.params.get::<ConfigParam34>().unwrap().unwrap();
         assert_eq!(parsed.list.len(), 1);
         assert_eq!(parsed.list[0].public_key.0, public_key.to_bytes());
 
-        let mut weak = ZerostateConfig::default();
-        weak.validators = vec![ed25519::PublicKey::from_bytes([0; 32]).unwrap()];
+        let mut weak = ZerostateConfig {
+            validators: vec![ed25519::PublicKey::from_bytes([0; 32]).unwrap()],
+            ..Default::default()
+        };
         assert!(weak.prepare_config_params(1).is_err());
     }
 
     #[test]
     fn programmatic_zero_master_key_is_rejected() {
-        let mut config = ZerostateConfig::default();
-        config.config_public_key = Some(ed25519::PublicKey::from_bytes([0; 32]).unwrap());
+        let mut config = ZerostateConfig {
+            config_public_key: Some(ed25519::PublicKey::from_bytes([0; 32]).unwrap()),
+            ..Default::default()
+        };
         let error = config.add_required_accounts().unwrap_err();
         assert!(
             error
@@ -2240,8 +2260,10 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let input = temp.path().join("config.json");
         let output = temp.path().join("zerostate.boc");
-        let mut config = ZerostateConfig::default();
-        config.global_id = -239;
+        let mut config = ZerostateConfig {
+            global_id: -239,
+            ..Default::default()
+        };
         config.config_code = Some(changed);
         std::fs::write(&input, serde_json::to_vec(&config)?)?;
         let error = generate_zerostate(&input, &output, 1, false).unwrap_err();
@@ -2255,8 +2277,10 @@ mod tests {
         const NOW: u32 = 1_700_000_000;
 
         let public_key = ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
-        let mut config = ZerostateConfig::default();
-        config.config_public_key = Some(public_key);
+        let mut config = ZerostateConfig {
+            config_public_key: Some(public_key),
+            ..Default::default()
+        };
         config.minter_public_key = Some(public_key);
         config
             .params
@@ -2298,14 +2322,14 @@ mod tests {
                 .get(hash)
                 .unwrap()
                 .expect("public account library is missing from the global dictionary");
-            assert_eq!(lib.publishers.get(&minter_address).unwrap(), Some(()));
+            assert_eq!(lib.publishers.get(minter_address).unwrap(), Some(()));
         }
         for hash in &private_libraries {
             assert!(state.libraries.get(hash).unwrap().is_none());
         }
 
         let accounts = state.load_accounts().unwrap();
-        let (_, minter) = accounts.get(&minter_address).unwrap().unwrap();
+        let (_, minter) = accounts.get(minter_address).unwrap().unwrap();
         let minter = minter.load_account().unwrap().unwrap();
         let AccountState::Active(minter_state) = minter.state else {
             panic!("stored minter account is not active");
@@ -2351,8 +2375,10 @@ mod tests {
 
     fn d03_config(holders: &[(HashBytes, Dict<HashBytes, SimpleLib>)]) -> ZerostateConfig {
         let key = ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
-        let mut config = ZerostateConfig::default();
-        config.config_public_key = Some(key);
+        let mut config = ZerostateConfig {
+            config_public_key: Some(key),
+            ..Default::default()
+        };
         config.validators = vec![key];
         config
             .params
@@ -2522,8 +2548,10 @@ mod tests {
     #[test]
     fn zerostate_embedded_minter_preserves_exact_library_entries() {
         let key = ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
-        let mut config = ZerostateConfig::default();
-        config.config_public_key = Some(key);
+        let mut config = ZerostateConfig {
+            config_public_key: Some(key),
+            ..Default::default()
+        };
         config.minter_public_key = Some(key);
         config
             .params
@@ -2707,7 +2735,6 @@ mod launch_flow_test {
         Executor::new(&executor_params(config, now)?, &parsed)
             .begin_ordinary(address, false, message, state)?
             .commit()
-            .map_err(Into::into)
     }
 
     fn tick(
@@ -2721,7 +2748,6 @@ mod launch_flow_test {
         Executor::new(&executor_params(config, now)?, &parsed)
             .begin_tick_tock(address, kind, state)?
             .commit()
-            .map_err(Into::into)
     }
 
     fn message(src: &StdAddr, dst: &StdAddr, body: Cell, amount: u128) -> OwnedMessage {
@@ -2752,15 +2778,17 @@ mod launch_flow_test {
             AbiVersion::V2_1,
             &mut data.as_slice()?,
         )?;
-        crate::util::elector::data::PartialElectorData::from_abi(value).map_err(Into::into)
+        crate::util::elector::data::PartialElectorData::from_abi(value)
     }
 
     #[test]
     fn embedded_elector_election_fits_half_production_special_gas() -> Result<()> {
         const ELECT_AT: u32 = 100_000;
         const PARTICIPANTS: usize = 1_095;
-        let mut genesis = ZerostateConfig::default();
-        genesis.global_id = -239;
+        let mut genesis = ZerostateConfig {
+            global_id: -239,
+            ..Default::default()
+        };
         genesis.config_public_key =
             Some(ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([0x42; 32])).public_key);
         genesis.validators = (1..=13)
@@ -2777,7 +2805,7 @@ mod launch_flow_test {
         let elector_addr = StdAddr::new(-1, elector_hash);
         let (_, mut elector_state) = state
             .load_accounts()?
-            .get(&elector_hash)?
+            .get(elector_hash)?
             .context("missing elector account")?;
 
         let mut participants = Dict::<HashBytes, GasParticipant>::new();
@@ -2854,8 +2882,10 @@ mod launch_flow_test {
             .map(|n| ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([n; 32])))
             .collect::<Vec<_>>();
         let wallet = StdAddr::new(-1, HashBytes([0xaa; 32]));
-        let mut genesis = ZerostateConfig::default();
-        genesis.global_id = -239;
+        let mut genesis = ZerostateConfig {
+            global_id: -239,
+            ..Default::default()
+        };
         genesis.config_public_key = Some(master.public_key);
         genesis.validators = validators[..4].iter().map(|v| v.public_key).collect();
         genesis.prepare_config_params(NOW)?;
@@ -2877,10 +2907,10 @@ mod launch_flow_test {
         let elector_addr = StdAddr::new(-1, elector_hash);
         let accounts = state.load_accounts()?;
         let (_, mut config_state) = accounts
-            .get(&config_hash)?
+            .get(config_hash)?
             .context("missing config account")?;
         let (_, mut elector_state) = accounts
-            .get(&elector_hash)?
+            .get(elector_hash)?
             .context("missing elector account")?;
         let initial = config_from_account(&config_state)?;
         validate_config_candidate(&initial, None, NOW)?;
