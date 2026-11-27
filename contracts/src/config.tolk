@@ -37,7 +37,8 @@ const PARAM_IDX_ELECTOR_CODE = -1001
 fun isSpecialCriticalParam(paramIdx: int32): bool {
     return paramIdx == PARAM_IDX_OWN_PUBKEY
         || paramIdx == PARAM_IDX_CONFIG_CODE
-        || paramIdx == PARAM_IDX_ELECTOR_CODE;
+        || paramIdx == PARAM_IDX_ELECTOR_CODE
+        || paramIdx == PARAM_IDX_VOTE_CONFIG;
 }
 
 const PROPOSALS_KEY_LEN = 256
@@ -534,6 +535,11 @@ fun CheckedProposal.prepare(
             return CheckedProposal { paramIdx: null, paramValue: null };
         }
     }
+    if (content.paramIdx == PARAM_IDX_VOTE_CONFIG) {
+        if (content.paramValue == null || !isValidVotingSetup(content.paramValue!)) {
+            return CheckedProposal { paramIdx: null, paramValue: null };
+        }
+    }
 
     // Check current value hash if the proposal expects a specific value to be changed.
     val currentValue = configDict.iDictGetRefOrNull(PARAM_KEY_LEN, content.paramIdx);
@@ -629,6 +635,7 @@ fun executeAction(mutate data: Storage, op: int, body: slice) {
             val value = body.loadRef();
             body.assertEnd();
             assert(index != 0 || isValidConfigAddressValue(value), 42);
+            assert(index != PARAM_IDX_VOTE_CONFIG || isValidVotingSetup(value), 42);
             (data.configRoot as dict).iDictSetRef(32, index, value);
         }
         else => {

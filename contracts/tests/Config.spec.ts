@@ -332,6 +332,52 @@ describe("Config", () => {
     expect(tx.description.aborted).toBe(false);
     expect((await getters(blockchain, config).getParams()).getRaw(0)).toEqualCell(original);
   });
+
+  it("rejects malformed or unwinnable parameter 11 master updates", async () => {
+    const original = (await getters(blockchain, config).getParams()).getRaw(11)!;
+    const malformed = beginCell().storeUint(0x91, 8)
+      .storeRef(beginCell().storeUint(0x36, 8).endCell())
+      .storeRef(beginCell().storeUint(0x36, 8).endCell()).endCell();
+    const impossible = beginCell().storeUint(0x91, 8)
+      .storeRef(beginCell().storeUint(0x36, 8).storeUint(1, 8)
+        .storeUint(1, 8).storeUint(2, 8).storeUint(0, 8)
+        .storeUint(1, 32).storeUint(2, 32).storeUint(0, 32)
+        .storeUint(0, 32).endCell())
+      .storeRef(original.refs[1]).endCell();
+    for (const value of [malformed, impossible]) {
+      const seqno = (await getters(blockchain, config).getData()).seqno;
+      const signed = beginCell().storeUint(0x43665021, 32)
+        .storeUint(seqno, 32).storeUint(0xffffffff, 32)
+        .storeInt(11, 32).storeRef(value).endCell();
+      const body = beginCell()
+        .storeBuffer(sign(signed.hash(), masterKey.secretKey))
+        .storeSlice(signed.asSlice()).endCell();
+      const tx = await config.receiveMessage({
+        info: { type: "external-in", dest: CONFIG_ADDR, importFee: 0n }, body,
+      });
+      assert(tx.description.type === "generic");
+      assert(tx.description.computePhase.type === "vm");
+      expect(tx.description.computePhase.exitCode).toBe(42);
+      expect((await getters(blockchain, config).getParams()).getRaw(11))
+        .toEqualCell(original);
+    }
+  });
+
+  it("accepts a valid parameter 11 master update", async () => {
+    const value = (await getters(blockchain, config).getParams()).getRaw(11)!;
+    const signed = beginCell().storeUint(0x43665021, 32)
+      .storeUint(0, 32).storeUint(0xffffffff, 32)
+      .storeInt(11, 32).storeRef(value).endCell();
+    const body = beginCell()
+      .storeBuffer(sign(signed.hash(), masterKey.secretKey))
+      .storeSlice(signed.asSlice()).endCell();
+    const tx = await config.receiveMessage({
+      info: { type: "external-in", dest: CONFIG_ADDR, importFee: 0n }, body,
+    });
+    assert(tx.description.type === "generic");
+    expect(tx.description.aborted).toBe(false);
+    expect((await getters(blockchain, config).getParams()).getRaw(11)).toEqualCell(value);
+  });
 });
 
 function getters(

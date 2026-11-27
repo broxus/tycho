@@ -250,6 +250,9 @@ describe("Config P7 governance regression harness", () => {
   });
 
   it("creates a proposal to remove a non-mandatory config parameter", async () => {
+    const data = await getters().getData();
+    data.configRoot.set(101, beginCell().storeUint(7, 8).endCell());
+    await replaceConfigData(data);
     const proposal = await createProposal({
       paramIdx: 101,
       paramValue: null,
@@ -257,6 +260,69 @@ describe("Config P7 governance regression harness", () => {
     });
     expect(responseTag(proposal.tx)).toBe(ANSWER_TAG_PROPOSAL_CREATED);
     expect((await getStoredProposal(proposal.hash))?.content.paramValue).toBeNull();
+    const updated = await getters().getData();
+    const stored = updated.proposals.get(bufferToBigInt(proposal.hash))!;
+    stored.weightRemaining = 0n;
+    stored.wins = 1;
+    updated.proposals.set(bufferToBigInt(proposal.hash), stored);
+    await replaceConfigData(updated);
+    const vote = await sendVote(makeVoteBody(initialRound.keyPairs[0], 0,
+      proposal.hash, initialRound.cell.hash()));
+    expectNotAborted(vote);
+    expect((await getters().getParams()).getRaw(101)).toBeUndefined();
+  });
+
+  it("requires critical voting to change parameter 11 even when omitted from the critical list", async () => {
+    const proposal = await createProposal({
+      paramIdx: 11,
+      paramValue: makeCandidate010VotingSetup(),
+      isCritical: false,
+    });
+    expect(responseTag(proposal.tx)).toBe(ANSWER_TAG_PROPOSAL_EXPECTED_CRITICAL);
+    expect(await getStoredProposal(proposal.hash)).toBeNull();
+  });
+
+  it("cannot delete parameter 11 through an accepted proposal", async () => {
+    const original = (await getters().getParams()).getRaw(11)!;
+    const proposal = await createProposal({ paramIdx: 11, paramValue: null, isCritical: true });
+    const data = await getters().getData();
+    const key = bufferToBigInt(proposal.hash);
+    const stored = data.proposals.get(key)!;
+    stored.weightRemaining = 0n;
+    stored.wins = 3;
+    data.proposals.set(key, stored);
+    await replaceConfigData(data);
+    const tx = await sendVote(makeVoteBody(initialRound.keyPairs[0], 0,
+      proposal.hash, initialRound.cell.hash()));
+    expectNotAborted(tx);
+    expect((await getters().getParams()).getRaw(11)).toEqualCell(original);
+    expect(responseTag((await createProposal({ paramIdx: 101,
+      paramValue: beginCell().storeUint(1, 1).endCell(), isCritical: false })).tx))
+      .toBe(ANSWER_TAG_PROPOSAL_CREATED);
+  });
+
+  it("cannot install unwinnable parameter 11 through an accepted proposal", async () => {
+    const original = (await getters().getParams()).getRaw(11)!;
+    const badNormal = makeProposalSetup({
+      minTotalRounds: 2, maxTotalRounds: 2, minWins: 3, maxLosses: 1,
+      minStoreSec: 1, maxStoreSec: 10_000_000, bitPrice: 1, cellPrice: 500,
+    });
+    const invalid = beginCell().storeUint(0x91, 8).storeRef(badNormal)
+      .storeRef(makeProposalSetup({ minTotalRounds: 4, maxTotalRounds: 7,
+        minWins: 4, maxLosses: 2, minStoreSec: 5_000_000,
+        maxStoreSec: 20_000_000, bitPrice: 2, cellPrice: 1000 })).endCell();
+    const proposal = await createProposal({ paramIdx: 11, paramValue: invalid, isCritical: true });
+    const data = await getters().getData();
+    const key = bufferToBigInt(proposal.hash);
+    const stored = data.proposals.get(key)!;
+    stored.weightRemaining = 0n;
+    stored.wins = 3;
+    data.proposals.set(key, stored);
+    await replaceConfigData(data);
+    const tx = await sendVote(makeVoteBody(initialRound.keyPairs[0], 0,
+      proposal.hash, initialRound.cell.hash()));
+    expectNotAborted(tx);
+    expect((await getters().getParams()).getRaw(11)).toEqualCell(original);
   });
 
   it("acknowledges a proposal when configured storage prices are zero", async () => {
