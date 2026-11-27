@@ -121,8 +121,13 @@ impl Downloader {
             let author_state = guard.data.peer_state(&point_id.author);
             (undone_peers.clone(), author_state, guard.updates())
         };
-        let peer_count = PeerCount::try_from(undone_peers.len())
-            .expect("validator set is unknown, must keep prev epoch's set for sync");
+        let Ok(peer_count) = PeerCount::try_from(undone_peers.len()) else {
+            tracing::warn!(
+                round = point_id.round.0,
+                "dependency validator set was forgotten"
+            );
+            return Ok(DownloadResult::NotFound);
+        };
 
         let mut interval = tokio::time::interval(Duration::from_millis(
             ctx.conf().consensus.download_retry_millis.get() as _,
@@ -673,7 +678,8 @@ mod tests {
 
     use super::*;
     use crate::effects::{EngineCtx, RoundCtx};
-    use crate::models::Digest;
+    use crate::intercom::InitPeers;
+    use crate::models::{Digest, Round};
     use crate::test_utils::{self, default_test_config};
 
     #[tokio::test]
@@ -1095,6 +1101,50 @@ mod tests {
         .await
         .expect("two independent negatives must terminate")
         .unwrap();
+        assert!(matches!(result, DownloadResult::NotFound));
+    }
+
+    #[tokio::test]
+    async fn forgotten_epoch_does_not_panic_download() {
+        let peers: [(PeerId, Arc<KeyPair>); 4] = array::from_fn(|i| {
+            let keys = KeyPair::from(&SecretKey::from_bytes([i as u8; 32]));
+            (PeerId::from(keys.public_key), Arc::new(keys))
+        });
+        let conf = default_test_config();
+        let (schedule, downloader, genesis, engine_ctx) =
+            test_utils::make_engine_parts(&conf, &peers, peers[0].1.clone());
+        let id = PointId {
+            round: genesis.info().round().next(),
+            author: peers[1].0,
+            digest: Digest::random(),
+        };
+        assert_eq!(
+            schedule.read().data.peers_state_for(id.round.next()).len(),
+            4
+        );
+        for start in [10, 20, 30] {
+            let mut next = InitPeers::new(peers.iter().map(|(peer, _)| *peer).collect());
+            next.curr_start_round = start;
+            schedule.set_peers(&next);
+            schedule.apply_scheduled(Round(start));
+        }
+        assert_eq!(
+            schedule.read().data.peers_state_for(id.round.next()).len(),
+            0
+        );
+        let round_ctx = RoundCtx::new(&engine_ctx, Round(30));
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (_broadcast_tx, broadcast_rx) = oneshot::channel();
+        let result = downloader
+            .run(
+                &id,
+                Some(peers[2].0),
+                rx,
+                broadcast_rx,
+                DownloadCtx::new(&round_ctx, &id),
+            )
+            .await
+            .unwrap();
         assert!(matches!(result, DownloadResult::NotFound));
     }
 
