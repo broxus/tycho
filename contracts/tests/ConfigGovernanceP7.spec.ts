@@ -638,10 +638,23 @@ describe("Config P7 governance regression harness", () => {
       first.hash, initialRound.cell.hash())));
   });
 
-  it("restores a removed master key through a critical proposal", async () => {
+  it("removes and restores the master key through critical proposals", async () => {
+    const removal = await createProposal({
+      paramIdx: PARAM_IDX_OWN_PUBKEY,
+      paramValue: null,
+      isCritical: true,
+    });
+    expect(responseTag(removal.tx)).toBe(ANSWER_TAG_PROPOSAL_CREATED);
     const data = await getters().getData();
-    data.publicKey = 0n;
+    const stored = data.proposals.get(bufferToBigInt(removal.hash))!;
+    stored.weightRemaining = 0n;
+    stored.wins = 3;
+    data.proposals.set(bufferToBigInt(removal.hash), stored);
     await replaceConfigData(data);
+    expectNotAborted(await sendVote(makeVoteBody(
+      initialRound.keyPairs[0], 0, removal.hash, initialRound.cell.hash(),
+    )));
+    expect((await getters().getData()).publicKey).toBe(0n);
 
     const newMasterKey = makeKeyPair(243);
     const masterAction = (key: KeyPair, seqno: number) => {

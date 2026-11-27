@@ -647,7 +647,7 @@ fun isValidConfigAddressValue(value: cell): bool {
 
 fun isValidMasterPublicKey(value: cell?): bool {
     if (value == null) {
-        return false;
+        return true; // A critical vote may remove the master key.
     }
     val cs = value!.beginParse();
     val (bits, refs) = cs.remainingBitsAndRefsCount();
