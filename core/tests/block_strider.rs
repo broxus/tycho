@@ -61,7 +61,16 @@ impl Service<ServiceRequest> for ScriptedBlockService {
     type OnMessageFuture = Ready<()>;
 
     fn on_query(&self, req: ServiceRequest) -> Self::OnQueryFuture {
-        if let Ok(rpc::GetBlockFull { block_id }) = req.parse_tl::<rpc::GetBlockFull>() {
+        let requested_id = req
+            .parse_tl::<rpc::GetBlockFull>()
+            .ok()
+            .map(|request| request.block_id)
+            .or_else(|| {
+                req.parse_tl::<rpc::GetNextBlockFull>()
+                    .ok()
+                    .map(|request| request.prev_block_id)
+            });
+        if let Some(block_id) = requested_id {
             self.requested_ids.lock().unwrap().push(block_id);
 
             let compressed = Bytes::from(zstd_compress_simple(&self.response.block_data));
@@ -254,7 +263,10 @@ struct LiveProviderHarness {
     _client: LoopbackRpcNode,
 }
 
-async fn make_live_provider_harness(response: ShardRpcFixture) -> Result<LiveProviderHarness> {
+async fn make_live_provider_harness(
+    response: ShardRpcFixture,
+    populated_storage: bool,
+) -> Result<LiveProviderHarness> {
     let requested_ids = Arc::new(Mutex::new(Vec::new()));
     let service = ScriptedBlockService {
         response,
@@ -282,10 +294,18 @@ async fn make_live_provider_harness(response: ShardRpcFixture) -> Result<LivePro
     let rpc_client = BlockchainRpcClient::builder()
         .with_public_overlay_client(overlay_client)
         .build();
-    let (storage_context, storage_dir) = StorageContext::new_temp().await?;
-    let storage = CoreStorage::open(storage_context, CoreStorageConfig::new_potato()).await?;
+    let (storage, storage_dir) = if populated_storage {
+        storage::init_storage().await?
+    } else {
+        let (storage_context, storage_dir) = StorageContext::new_temp().await?;
+        (
+            CoreStorage::open(storage_context, CoreStorageConfig::new_potato()).await?,
+            storage_dir,
+        )
+    };
     let mut provider_config = BlockchainBlockProviderConfig::default();
     provider_config.get_block_polling_interval = Duration::from_secs(5);
+    provider_config.get_next_block_polling_interval = Duration::from_secs(5);
     let provider = BlockchainBlockProvider::new(rpc_client, storage.clone(), provider_config);
 
     Ok(LiveProviderHarness {
@@ -302,7 +322,7 @@ async fn make_live_provider_harness(response: ShardRpcFixture) -> Result<LivePro
 #[tokio::test]
 async fn live_get_block_exact_id_positive_control_persists_only_requested_fixture() -> Result<()> {
     let fixtures = select_matched_shard_fixtures()?;
-    let harness = make_live_provider_harness(fixtures.requested.clone()).await?;
+    let harness = make_live_provider_harness(fixtures.requested.clone(), false).await?;
     let relation = tycho_block_util::block::BlockIdRelation {
         mc_block_id: fixtures.requested.mc_block_id,
         block_id: fixtures.requested.block_id,
@@ -346,7 +366,7 @@ async fn live_get_block_exact_id_positive_control_persists_only_requested_fixtur
 #[tokio::test]
 async fn live_get_block_rejects_valid_substituted_id_before_persistence() -> Result<()> {
     let fixtures = select_matched_shard_fixtures()?;
-    let harness = make_live_provider_harness(fixtures.substituted.clone()).await?;
+    let harness = make_live_provider_harness(fixtures.substituted.clone(), false).await?;
     let relation = tycho_block_util::block::BlockIdRelation {
         mc_block_id: fixtures.requested.mc_block_id,
         block_id: fixtures.requested.block_id,
@@ -379,6 +399,55 @@ async fn live_get_block_rejects_valid_substituted_id_before_persistence() -> Res
         "secure oracle failed: returned_id={returned_id:?}, neighbour_score={score_before}->{score_after}, durable_B_before={substituted_before:?}, durable_B_after={substituted_after:?}"
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_get_next_block_rejects_signed_block_with_wrong_predecessor() -> Result<()> {
+    let archive = utils::parse_archive(&utils::read_file("archive_1.bin")?)?;
+    let block_id = *archive
+        .mc_block_ids
+        .values()
+        .find(|id| id.seqno > 1)
+        .context("archive has no masterchain block after seqno 1")?;
+    let entry = archive
+        .blocks
+        .get(&block_id)
+        .context("masterchain entry missing")?;
+    let block_data = entry.block.clone().context("block data missing")?;
+    let block = BlockStuff::deserialize_checked(&block_id, &block_data)?;
+    let (real_prev, _) = block.construct_prev_id()?;
+    let forged_prev = BlockId {
+        root_hash: Default::default(),
+        ..real_prev
+    };
+    assert_ne!(forged_prev, real_prev);
+    let fixture = ShardRpcFixture {
+        mc_block_id: block_id,
+        block_id,
+        block_data,
+        proof_data: entry.proof.clone().context("proof missing")?,
+        queue_diff_data: entry.queue_diff.clone().context("queue diff missing")?,
+    };
+    let harness = make_live_provider_harness(fixture, true).await?;
+    let score_before = harness.neighbour.get_stats().score;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        harness.provider.get_next_block(&forged_prev),
+    )
+    .await;
+    let returned_id = match outcome {
+        Err(_) | Ok(None) => None,
+        Ok(Some(Ok(block))) => Some(*block.id()),
+        Ok(Some(Err(e))) => return Err(e),
+    };
+    let score_after = harness.neighbour.get_stats().score;
+
+    assert_eq!(harness.requested_ids.lock().unwrap().first(), Some(&forged_prev));
+    assert!(
+        returned_id.is_none() && score_before > score_after,
+        "accepted block {returned_id:?} whose previous reference differs from {forged_prev}"
+    );
     Ok(())
 }
 

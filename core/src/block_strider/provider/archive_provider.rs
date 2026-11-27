@@ -96,7 +96,7 @@ impl ArchiveBlockProvider {
                 break None;
             };
 
-            let Some(block_id) = info.archive.mc_block_ids.get(&next_mc_seqno) else {
+            let Some(next_block_id) = info.archive.mc_block_ids.get(&next_mc_seqno) else {
                 tracing::error!(
                     "received archive does not contain mc block with seqno {next_mc_seqno}"
                 );
@@ -108,7 +108,7 @@ impl ArchiveBlockProvider {
             };
 
             match self
-                .checked_get_entry_by_id(&info.archive, block_id, block_id)
+                .checked_get_entry_by_id(&info.archive, next_block_id, next_block_id, Some(block_id))
                 .await
             {
                 Ok(block) => {
@@ -116,7 +116,7 @@ impl ArchiveBlockProvider {
                     return Some(Ok(block.clone()));
                 }
                 Err(e) => {
-                    tracing::error!(archive_key, %block_id, "invalid archive entry: {e:?}");
+                    tracing::error!(archive_key, %next_block_id, "invalid archive entry: {e:?}");
                     this.remove_archive_if_same(archive_key, &info);
                     if let Some(from) = &info.from {
                         from.punish(PunishReason::Malicious);
@@ -147,7 +147,7 @@ impl ArchiveBlockProvider {
             };
 
             match self
-                .checked_get_entry_by_id(&info.archive, &mc_block_id, &block_id)
+                .checked_get_entry_by_id(&info.archive, &mc_block_id, &block_id, None)
                 .await
             {
                 Ok(block) => return Some(Ok(block.clone())),
@@ -167,11 +167,20 @@ impl ArchiveBlockProvider {
         archive: &Arc<Archive>,
         mc_block_id: &BlockId,
         block_id: &BlockId,
+        expected_prev_block_id: Option<&BlockId>,
     ) -> Result<BlockStuffAug> {
         let (block, ref proof, ref queue_diff) = match archive.get_entry_by_id(block_id).await {
             Ok(entry) => entry,
             Err(e) => anyhow::bail!("archive is corrupted: {e:?}"),
         };
+
+        if let Some(expected_prev_block_id) = expected_prev_block_id {
+            let (actual_prev_block_id, other_prev_block_id) = block.construct_prev_id()?;
+            anyhow::ensure!(
+                actual_prev_block_id == *expected_prev_block_id && other_prev_block_id.is_none(),
+                "archive block predecessor mismatch (expected: {expected_prev_block_id}, got: {actual_prev_block_id})"
+            );
+        }
 
         self.inner
             .proof_checker

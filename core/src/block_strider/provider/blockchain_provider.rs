@@ -132,7 +132,12 @@ impl BlockchainBlockProvider {
                             Some(data) => {
                                 let mc_block_id = data.block_id;
                                 let parsed = self
-                                    .process_received_block(&mc_block_id, data, res.neighbour)
+                                    .process_received_block(
+                                        &mc_block_id,
+                                        Some(prev_block_id),
+                                        data,
+                                        res.neighbour,
+                                    )
                                     .await;
                                 if parsed.is_some() {
                                     return parsed;
@@ -208,7 +213,7 @@ impl BlockchainBlockProvider {
                             }
                             Some(data) => {
                                 let parsed = self
-                                    .process_received_block(mc_block_id, data, res.neighbour)
+                                    .process_received_block(mc_block_id, None, data, res.neighbour)
                                     .await;
                                 if parsed.is_some() {
                                     return parsed;
@@ -257,6 +262,7 @@ impl BlockchainBlockProvider {
     async fn process_received_block(
         &self,
         mc_block_id: &BlockId,
+        expected_prev_block_id: Option<&BlockId>,
         block_full: BlockDataFull,
         neighbour: Neighbour,
     ) -> OptionalBlockStuff {
@@ -283,6 +289,21 @@ impl BlockchainBlockProvider {
 
         match (block_stuff, block_proof, queue_diff) {
             (Ok(block), Ok(proof), Ok(diff)) => {
+                if let Some(expected_prev_block_id) = expected_prev_block_id {
+                    match block.construct_prev_id() {
+                        Ok((actual_prev_block_id, None))
+                            if &actual_prev_block_id == expected_prev_block_id => {}
+                        other => {
+                            neighbour.punish(PunishReason::Malicious);
+                            tracing::warn!(
+                                %expected_prev_block_id,
+                                actual_prev_block_id = ?other,
+                                "received block with wrong predecessor"
+                            );
+                            return None;
+                        }
+                    }
+                }
                 let proof = WithArchiveData::new(proof, block_full.proof_data);
                 let diff = WithArchiveData::new(diff, block_full.queue_diff_data);
                 if let Err(e) = self
