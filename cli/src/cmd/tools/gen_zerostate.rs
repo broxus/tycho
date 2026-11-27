@@ -60,8 +60,11 @@ fn write_default_config(config_path: &PathBuf, force: bool) -> Result<()> {
         anyhow::bail!("config file already exists, use --force to overwrite");
     }
 
-    let config = ZerostateConfig::default();
-    std::fs::write(config_path, serde_json::to_string_pretty(&config).unwrap())?;
+    let mut config = serde_json::to_value(ZerostateConfig::default())?;
+    config["config_public_key"] = serde_json::Value::String(
+        "REPLACE_WITH_VALID_NON_SMALL_ORDER_ED25519_PUBLIC_KEY".into(),
+    );
+    std::fs::write(config_path, serde_json::to_string_pretty(&config)?)?;
     Ok(())
 }
 
@@ -1954,6 +1957,24 @@ mod tests {
         let value = serde_json::to_value(&config).unwrap();
         let decoded: ZerostateConfig = serde_json::from_value(value).unwrap();
         assert_eq!(decoded.config_public_key, Some(public_key));
+    }
+
+    #[test]
+    fn genesis_template_requires_an_operator_master_key() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let template = temp.path().join("genesis.json");
+        write_default_config(&template, false)?;
+        let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&template)?)?;
+        assert_eq!(
+            value["config_public_key"],
+            "REPLACE_WITH_VALID_NON_SMALL_ORDER_ED25519_PUBLIC_KEY"
+        );
+        assert!(serde_json::from_value::<ZerostateConfig>(value.clone()).is_err());
+        let key = ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([0x24; 32]));
+        value["config_public_key"] = serde_json::to_value(key)?;
+        let parsed: ZerostateConfig = serde_json::from_value(value)?;
+        assert_eq!(parsed.config_public_key, Some(key));
+        Ok(())
     }
 
     #[test]
