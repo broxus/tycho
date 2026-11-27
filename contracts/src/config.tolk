@@ -239,6 +239,7 @@ fun onExternalMessage(body: slice) {
         proceedRegisterVote(mutate data, proposalHash, validatorIdx, validator.weight);
     } else {
         // Otherwise it is a "dictator" external message and we use the stored pubkey.
+        assert(data.publicKey != 0, 34);
         assert(isSignatureValid(body.hash(), signature, data.publicKey), 34);
         acceptExternalMessage();
 

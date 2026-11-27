@@ -2,6 +2,7 @@ import { address, beginCell, Cell, Dictionary, toNano } from "@ton/core";
 import {
   Blockchain,
   createShardAccount,
+  EmulationError,
   SandboxContract,
   SmartContract,
 } from "@ton/sandbox";
@@ -9,6 +10,7 @@ import "@ton/test-utils";
 import { compile } from "@ton/blueprint";
 import { getSecureRandomBytes, KeyPair, keyPairFromSeed } from "@ton/crypto";
 import { TychoExecutor } from "@tychosdk/emulator";
+import { createHash } from "crypto";
 
 import { ELECTOR_OP_CONFIRM_VSET } from "../wrappers/Elector";
 import {
@@ -48,6 +50,10 @@ describe("Config", () => {
   let config: SmartContract;
 
   beforeEach(async () => {
+    params.setSignatureModifiers({
+      signatureWithId: false,
+      signatureDomain: false,
+    });
     let currentVset = await makeStubValidatorSet({
       utimeSince: 1,
       utimeUntil: 10,
@@ -148,6 +154,62 @@ describe("Config", () => {
     const customConfig = await getters(blockchain, config).getParams();
     let newData = customConfig.getVsetInfo();
     expect(newData.nextHash).toEqual(bufferToBigInt(newVset.hash()));
+  });
+
+  it("rejects forged master actions when the stored public key is zero", async () => {
+    const data = await getters(blockchain, config).getData();
+    data.publicKey = 0n;
+    await blockchain.setShardAccount(
+      CONFIG_ADDR,
+      createShardAccount({
+        address: CONFIG_ADDR,
+        balance: toNano(500),
+        code,
+        data: beginCell().store(storeConfigData(data)).endCell(),
+      }),
+    );
+    config = await blockchain.getContract(CONFIG_ADDR);
+
+    // For an order-four zero public key, R = identity and S = 0 verify
+    // whenever the Ed25519 challenge is divisible by four.
+    const r = Buffer.concat([Buffer.from([1]), Buffer.alloc(31)]);
+    const forgedSignature = Buffer.concat([r, Buffer.alloc(32)]);
+    const groupOrder = (1n << 252n) + 27742317777372353535851937790883648493n;
+    let signedBody: Cell | undefined;
+    for (let nonce = 0; nonce < 100; nonce++) {
+      const candidate = beginCell()
+        .storeUint(0x43665021, 32)
+        .storeUint(0, 32)
+        .storeUint(0xffffffff, 32)
+        .storeInt(101, 32)
+        .storeRef(beginCell().storeUint(nonce, 32).endCell())
+        .endCell();
+      const challenge = createHash("sha512")
+        .update(r)
+        .update(Buffer.alloc(32))
+        .update(candidate.hash())
+        .digest();
+      const challengeInt = BigInt(
+        "0x" + Buffer.from(challenge).reverse().toString("hex"),
+      ) % groupOrder;
+      if (challengeInt % 4n === 0n) {
+        signedBody = candidate;
+        break;
+      }
+    }
+    expect(signedBody).toBeDefined();
+    const body = beginCell()
+      .storeBuffer(forgedSignature)
+      .storeSlice(signedBody!.asSlice())
+      .endCell();
+
+    await expect(
+      config.receiveMessage({
+        info: { type: "external-in", dest: CONFIG_ADDR, importFee: 0n },
+        body,
+      }),
+    ).rejects.toMatchObject({ exitCode: 34 } satisfies Partial<EmulationError>);
+    expect((await getters(blockchain, config).getData()).seqno).toBe(0);
   });
 });
 
