@@ -124,6 +124,7 @@ impl ValidatorSession {
                 shard_ident: info.shard_ident,
                 session_id: info.session_id,
                 exchanger: Arc::downgrade(&state),
+                query_limits: Default::default(),
             });
 
         if !net_context.overlays.add_private_overlay(&overlay) {
@@ -1017,7 +1018,65 @@ enum ValidationError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::{Arc, Weak};
+    use std::time::Instant;
+
     use tycho_block_util::block::weight_threshold;
+    use tycho_crypto::ed25519::{KeyPair, SecretKey};
+    use tycho_network::PeerId;
+    use tycho_slasher_traits::{NoopValidatorEventsRecorder, ValidatorEvents};
+    use tycho_types::models::{BlockId, ShardIdent};
+    use tycho_util::FastHashMap;
+
+    use super::*;
+    use crate::validator::BriefValidatorDescr;
+
+    #[test]
+    fn repeated_invalid_signatures_reach_strict_verification() {
+        let keypair = KeyPair::from(&SecretKey::from_bytes([7; 32]));
+        let peer_id = PeerId::from(keypair.public_key);
+        let events = ValidatorEvents::new(Arc::new(NoopValidatorEventsRecorder));
+        let state = SessionState {
+            shard_ident: ShardIdent::MASTERCHAIN,
+            weight_threshold: 2,
+            validators: Arc::new(FastHashMap::from_iter([(peer_id, BriefValidatorDescr {
+                peer_id,
+                public_key: keypair.public_key,
+                weight: 1,
+                validator_idx: 0,
+            })])),
+            block_signatures: TreeIndex::new(),
+            cached_signatures: TreeIndex::new(),
+            cancelled: CancellationToken::new(),
+            events_scope: events.begin_session((1, 1).into(), 1, 0, &Default::default(), &[]),
+        };
+        let slot = SignatureSlot::new(None);
+        let block = BlockSignatures {
+            block_id: BlockId::default(),
+            own_signature: Arc::new([0; 64]),
+            other_signatures: FastHashMap::default(),
+            total_weight: AtomicU64::new(0),
+            validated: AtomicBool::new(false),
+            cancelled: CancellationToken::new(),
+            events_scope: Weak::new(),
+        };
+        let started = Instant::now();
+        for i in 0..1000_u16 {
+            let mut bytes = [0_u8; 64];
+            bytes[..2].copy_from_slice(&i.to_le_bytes());
+            let signature = Arc::new(bytes);
+            assert!(matches!(
+                state.add_signature(&block, &slot, &peer_id, &signature),
+                Err(ValidationError::InvalidSignature)
+            ));
+        }
+        assert!(slot.load_full().is_none());
+        eprintln!(
+            "strict_checks=1000 elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
+    }
 
     #[test]
     fn weight_threshold_is_strict_two_thirds_at_u64_boundaries() {
