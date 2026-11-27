@@ -11,7 +11,7 @@ import {
 } from "@ton/core";
 import {compile} from "@ton/blueprint";
 import {Blockchain, createShardAccount} from "@ton/sandbox";
-import {TychoExecutor} from "@tychosdk/emulator";
+import {TychoExecutor, cryptoWithSignatureId} from "@tychosdk/emulator";
 
 import {
   ELECTOR_OP_NEW_STAKE,
@@ -30,7 +30,7 @@ import {
   loadElectorPoAData,
   storeElectorPoAData,
 } from "../wrappers/ElectorPoA";
-import {simpleInternal} from "../wrappers/util";
+import {ConfigParams, simpleInternal, ValidatorAccount} from "../wrappers/util";
 
 const ELECTOR_ADDR = address(
   "-1:3333333333333333333333333333333333333333333333333333333333333333"
@@ -270,33 +270,48 @@ describe("ElectorPoA", () => {
     params.set(101, beginCell().storeBuffer(manager.hash).endCell());
     blockchain.setConfig(beginCell().storeDictDirect(params).endCell());
 
+    const electionId = 12000;
+    blockchain.now = 11000;
+    await blockchain.setShardAccount(ELECTOR_ADDR, createShardAccount({
+      address: ELECTOR_ADDR, balance: toNano(500), code: newCode, workchain: -1,
+      data: beginCell().store(storeElectorPoAData({
+        currentElection: {
+          electAt: electionId, electClose: 20000, minStake: toNano(10000),
+          totalStake: 0n, participants: Dictionary.empty(), failed: false, finished: false,
+        },
+        credits: Dictionary.empty(), pastElections: Dictionary.empty(),
+        grams: 0n, activeId: 0, activeHash: 0n,
+        whitelist: Dictionary.empty(), whitelistEnabled: false,
+      })).endCell(),
+    }));
     const elector = await blockchain.getContract(ELECTOR_ADDR);
-    for (const op of [ELECTOR_POA_OP_ADD_ADDRESS, ELECTOR_POA_OP_REMOVE_ADDRESS]) {
-      await elector.receiveMessage(
-        simpleInternal({
-          src: manager,
-          dest: ELECTOR_ADDR,
-          value: toNano(1),
-          body: beginCell().storeUint(op, 32).storeUint(1, 64)
-            .storeBuffer(validator.hash).endCell(),
-        })
-      );
-    }
+    const account = ValidatorAccount.makeStub(validator);
+    const stakeMessage = () => account.createStakeMessage(ELECTOR_ADDR, {
+      stake: toNano(10000), stakeAt: electionId,
+      crypto: cryptoWithSignatureId(new ConfigParams(blockchain.config).getGlobalId()),
+    });
+    const manage = async (op: number) => elector.receiveMessage(simpleInternal({
+      src: manager, dest: ELECTOR_ADDR, value: toNano(1),
+      body: beginCell().storeUint(op, 32).storeUint(1, 64)
+        .storeBuffer(validator.hash).endCell(),
+    }));
+    await manage(ELECTOR_POA_OP_ADD_ADDRESS);
+    await elector.receiveMessage(stakeMessage());
+    assert(elector.accountState?.type === "active");
+    expect(loadElectorPoAData(elector.accountState.state.data!.asSlice())
+      .currentElection?.totalStake).toBe(toNano(10000));
+    await manage(ELECTOR_POA_OP_REMOVE_ADDRESS);
 
-    const tx = await elector.receiveMessage(
-      simpleInternal({
-        src: validator,
-        dest: ELECTOR_ADDR,
-        value: toNano(1000),
-        body: beginCell().storeUint(ELECTOR_OP_NEW_STAKE, 32)
-          .storeUint(2, 64).endCell(),
-      })
-    );
+    const tx = await elector.receiveMessage(stakeMessage());
     const reply = tx.outMessages.get(0)!;
     expect(reply.body.beginParse().loadUint(32)).toBe(ANSWER_TAG_STAKE_REJECTED);
     const response = reply.body.beginParse();
     response.skip(32 + 64);
     expect(response.loadUint(32)).toBe(STAKE_ERR_NOT_IN_WHITELIST);
+    assert(elector.accountState?.type === "active");
+    const data = loadElectorPoAData(elector.accountState.state.data!.asSlice());
+    expect(data.currentElection?.participants.size).toBe(1);
+    expect(data.currentElection?.totalStake).toBe(toNano(10000));
   });
 
   it("should migrate data on code update", async () => {
