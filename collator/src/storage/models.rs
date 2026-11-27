@@ -380,3 +380,28 @@ impl StoredValue for CommitPointerValue {
         Self { queue_key, seqno }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statistics_range_bounds_include_masterchain_destination() {
+        let key = |dest| {
+            StatKey {
+                shard_ident: ShardIdent::MASTERCHAIN,
+                partition: QueuePartitionIdx(0),
+                max_message: QueueKey::MIN,
+                dest,
+            }
+            .to_vec()
+        };
+        let masterchain = RouterAddr {
+            workchain: -1,
+            account: HashBytes([0x42; 32]),
+        };
+
+        assert!(key(RouterAddr::STORAGE_KEY_MIN) < key(masterchain));
+        assert!(key(masterchain) < key(RouterAddr::STORAGE_KEY_MAX));
+    }
+}

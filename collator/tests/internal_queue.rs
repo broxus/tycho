@@ -16,7 +16,7 @@ use tycho_collator::internal_queue::types::router::PartitionRouter;
 use tycho_collator::internal_queue::types::stats::DiffStatistics;
 use tycho_collator::queue_adapter::{MessageQueueAdapter, MessageQueueAdapterStdImpl};
 use tycho_collator::storage::InternalQueueStorage;
-use tycho_collator::storage::models::{ShardsInternalMessagesKey, StatKey};
+use tycho_collator::storage::models::{QueueRange, ShardsInternalMessagesKey, StatKey};
 use tycho_collator::storage::snapshot::{AccountStatistics, InternalQueueSnapshot};
 use tycho_collator::types::{TopBlockId, TopBlockIdUpdated};
 use tycho_core::global_config::ZerostateId;
@@ -1447,6 +1447,8 @@ async fn test_queue_tail_and_diff_info() -> anyhow::Result<()> {
     };
 
     let queue: QueueImpl<QueueStateStdImpl, StoredObject> = queue_factory.create()?;
+    let adapter: MessageQueueAdapterStdImpl<StoredObject> =
+        MessageQueueAdapterStdImpl::new(queue_factory.create()?);
 
     let block_mc1 = BlockId {
         shard: ShardIdent::MASTERCHAIN,
@@ -1653,6 +1655,66 @@ async fn test_queue_tail_and_diff_info() -> anyhow::Result<()> {
     // uncommitted: 0; committed: 0 (1)
     assert_eq!(diff_len_mc, 0);
 
+    // A diff ending at the processed frontier is excluded before and after local GC.
+    let frontier = end_key_mc1;
+    let block_tail_before_gc = adapter.get_diffs_tail_len(&ShardIdent::MASTERCHAIN, &frontier) + 1;
+    assert_eq!(block_tail_before_gc, 1);
+    let tx = queue_factory.state.storage.begin_transaction();
+    tx.delete(&[QueueRange {
+        partition: QueuePartitionIdx(0),
+        shard_ident: ShardIdent::MASTERCHAIN,
+        from: QueueKey::MIN,
+        to: frontier,
+    }])?;
+    tx.write()?;
+    let block_tail_after_gc = adapter.get_diffs_tail_len(&ShardIdent::MASTERCHAIN, &frontier) + 1;
+    assert_eq!(block_tail_after_gc, block_tail_before_gc);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_gc_removes_masterchain_statistics_at_upper_frontier() -> anyhow::Result<()> {
+    let (ctx, _tmp_dir) = StorageContext::new_temp().await?;
+    let storage = InternalQueueStorage::open(ctx)?;
+    let shard = ShardIdent::new_full(0);
+    let partition = QueuePartitionIdx(0);
+    let frontier = QueueKey::min_for_lt(1);
+    let dest = RouterAddr {
+        workchain: -1,
+        account: HashBytes([0x42; 32]),
+    };
+
+    let mut tx = storage.begin_transaction();
+    tx.insert_statistics(&StatKey::new(shard, partition, frontier, dest), 1);
+    tx.write()?;
+    let mut before = Default::default();
+    storage.make_snapshot().collect_stats_in_range(
+        &shard,
+        partition,
+        &QueueKey::MIN,
+        &QueueKey::MAX,
+        &mut before,
+    )?;
+    assert_eq!(before.get(&dest.to_int_addr()), Some(&1));
+
+    let tx = storage.begin_transaction();
+    tx.delete(&[QueueRange {
+        partition,
+        shard_ident: shard,
+        from: QueueKey::MIN,
+        to: frontier,
+    }])?;
+    tx.write()?;
+    let mut after = Default::default();
+    storage.make_snapshot().collect_stats_in_range(
+        &shard,
+        partition,
+        &QueueKey::MIN,
+        &QueueKey::MAX,
+        &mut after,
+    )?;
+    assert!(after.is_empty());
     Ok(())
 }
 

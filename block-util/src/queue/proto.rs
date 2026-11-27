@@ -316,13 +316,14 @@ pub struct RouterAddr {
 }
 
 impl RouterAddr {
-    pub const MIN: Self = Self {
-        workchain: i8::MIN,
+    // Storage keys compare the serialized workchain byte as unsigned.
+    pub const STORAGE_KEY_MIN: Self = Self {
+        workchain: 0,
         account: HashBytes::ZERO,
     };
 
-    pub const MAX: Self = Self {
-        workchain: i8::MAX,
+    pub const STORAGE_KEY_MAX: Self = Self {
+        workchain: -1,
         account: HashBytes([0xff; 32]),
     };
 

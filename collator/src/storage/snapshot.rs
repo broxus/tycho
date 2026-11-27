@@ -228,14 +228,14 @@ impl InternalQueueSnapshot {
             shard_ident: *shard_ident,
             partition,
             max_message: *from,
-            dest: RouterAddr::MIN,
+            dest: RouterAddr::STORAGE_KEY_MIN,
         };
 
         let to = StatKey {
             shard_ident: *shard_ident,
             partition,
             max_message: *to,
-            dest: RouterAddr::MAX,
+            dest: RouterAddr::STORAGE_KEY_MAX,
         };
 
         let from_bytes = from.to_vec();
@@ -296,13 +296,13 @@ impl InternalQueueSnapshot {
                 shard_ident: *shard_ident,
                 partition,
                 max_message: *from,
-                dest: RouterAddr::MIN,
+                dest: RouterAddr::STORAGE_KEY_MIN,
             };
             let to_key = StatKey {
                 shard_ident: *shard_ident,
                 partition,
                 max_message: *to,
-                dest: RouterAddr::MAX,
+                dest: RouterAddr::STORAGE_KEY_MAX,
             };
 
             let from_bytes = from_key.to_vec();
