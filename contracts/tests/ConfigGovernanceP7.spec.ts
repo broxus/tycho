@@ -249,6 +249,39 @@ describe("Config P7 governance regression harness", () => {
     expect(listed.get(proposalKey)!.voters).toEqual(new Set([0]));
   });
 
+  it("rejects external validator votes without consuming the master seqno", async () => {
+    const proposal = await createProposal({
+      paramIdx: 101,
+      paramValue: beginCell().storeUint(7, 8).endCell(),
+      isCritical: false,
+    });
+    const signedVote = beginCell()
+      .storeUint(CONFIG_OP_VOTE_FOR_PROPOSAL, 32)
+      .storeUint(0, 32).storeUint(0xffffffff, 32)
+      .storeUint(0, 16).storeBuffer(proposal.hash).endCell();
+    const signature = sign(signedVote.beginParse().loadBuffer(46),
+      initialRound.keyPairs[0].secretKey);
+    const externalVote = beginCell().storeBuffer(signature)
+      .storeSlice(signedVote.asSlice()).endCell();
+    const sendExternal = (body: Cell) => config.receiveMessage({
+      info: { type: "external-in" as const, dest: CONFIG_ADDR, importFee: 0n },
+      body,
+    });
+    await expect(sendExternal(externalVote)).rejects.toMatchObject({ exitCode: 32 });
+    expect((await getters().getData()).seqno).toBe(0);
+    expect((await getStoredProposal(proposal.hash))!.voters.size).toBe(0);
+
+    const signedMaster = beginCell().storeUint(0x43665021, 32)
+      .storeUint(0, 32).storeUint(0xffffffff, 32)
+      .storeInt(101, 32)
+      .storeRef(beginCell().storeUint(8, 8).endCell()).endCell();
+    const masterBody = beginCell()
+      .storeBuffer(sign(signedMaster.hash(), masterKey.secretKey))
+      .storeSlice(signedMaster.asSlice()).endCell();
+    expectNotAborted(await sendExternal(masterBody));
+    expect((await getters().getData()).seqno).toBe(1);
+  });
+
   it("creates a proposal to remove a non-mandatory config parameter", async () => {
     const data = await getters().getData();
     data.configRoot.set(101, beginCell().storeUint(7, 8).endCell());

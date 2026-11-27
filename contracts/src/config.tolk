@@ -197,8 +197,7 @@ fun onRunTickTock(_isTock: bool) {
 //
 // === External message logic ===
 //
-/// Handles proposal votes sent as external messages.
-/// Can also execute actions directly if "dictator" pubkey is set.
+/// Executes actions directly if the master public key is set.
 fun onExternalMessage(body: slice) {
     val signature = body.loadBits(512);
     var cs = body;
@@ -218,41 +217,20 @@ fun onExternalMessage(body: slice) {
     // Basic replay protection.
     assert(data.seqno == seqno, 33);
 
-    if (op == CONFIG_OP_VOTE_FOR_PROPOSAL) {
-        // Validators from the current vset can vote for proposals
-        // via external messages signed by their keys.
-        val validatorIdx = cs.loadUint(16);
-        val proposalHash = cs.loadUint(256);
-        cs.assertEnd();
+    // Votes use the internal relay path. External votes shared the master
+    // seqno and let validators consume it with free accepted transactions.
+    assert(op != CONFIG_OP_VOTE_FOR_PROPOSAL, 32);
+    assert(data.publicKey != 0, 34);
+    assert(isSignatureValid(body.hash(), signature, data.publicKey), 34);
+    acceptExternalMessage();
 
-        // Get validator pubkey by index and use it to check message signature.
-        var validatorCs = CurrentVset.getValidatorDescription(validatorIdx);
-        val validator = ValidatorDescr.readFromSlice(mutate validatorCs!);
-        assert(isSliceSignatureValid(body, signature, validator.pubkey), 34);
-        acceptExternalMessage();
+    // Ensure that replay protection is applied and committed first.
+    data.seqno = increaseSeqno(data.seqno);
+    data.save();
+    commitContractDataAndActions();
 
-        // Ensure that replay protection is applied and commited first.
-        data.seqno = increaseSeqno(data.seqno);
-        data.save();
-        commitContractDataAndActions();
-
-        // Continue to execute proposed action.
-        proceedRegisterVote(mutate data, proposalHash, validatorIdx, validator.weight);
-    } else {
-        // Otherwise it is a "dictator" external message and we use the stored pubkey.
-        assert(data.publicKey != 0, 34);
-        assert(isSignatureValid(body.hash(), signature, data.publicKey), 34);
-        acceptExternalMessage();
-
-        // Ensure that replay protection is applied and commited first.
-        data.seqno = increaseSeqno(data.seqno);
-        data.save();
-        commitContractDataAndActions();
-
-        // Continue to execute action.
-        executeAction(mutate data, op, cs);
-        data.save();
-    }
+    executeAction(mutate data, op, cs);
+    data.save();
 }
 
 //
