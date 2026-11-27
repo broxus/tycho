@@ -69,7 +69,7 @@ function cases() {
     seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
     return seed >>> 0;
   };
-  const result: { members: Member[]; min: number; max: number }[] = [];
+  const result: { members: Member[]; min: number; max: number; electAt: number }[] = [];
   const sizes = [0, 1, 2, 3, 4, 5, 8, 13, 21, 34, 50];
   for (let c = 0; c < 88; c++) {
     const size = sizes[c % sizes.length];
@@ -77,14 +77,15 @@ function cases() {
     const min = 1 + (rand() % 6);
     const members: Member[] = [];
     for (let i = 0; i < size; i++) {
-      const stake = toNano(5000 + (rand() % 17) * 5000);
+      const stake = toNano(5000 + (rand() % 25) * 5000);
       const pubkey = BigInt((c + 1) * 1000 + i + 1);
       members.push({ pubkey, value: {
-        stake, time: 100 + (rand() % 4), maxFactor: 65536 + (rand() % 131073),
+        stake, time: (c % 2 ? 0x80000000 : 100) + (rand() % 4),
+        maxFactor: 65536 + (rand() % 196609),
         addr: BigInt(i % 7 + 1), adnlAddr: pubkey + 900000n,
       } });
     }
-    result.push({ members, min, max });
+    result.push({ members, min, max, electAt: (c % 2 ? 0x80010000 : 100000) + c });
   }
   return result;
 }
@@ -93,7 +94,11 @@ describe("Elector election differential", () => {
   it("matches the old selection, ordering, frozen stakes, and every refund in 88 cases", async () => {
     const code = await compile("Elector");
     const executor = await TychoExecutor.create();
-    for (const [index, { members, min, max }] of cases().entries()) {
+    const generated = cases();
+    expect(generated.some(({ members }) => members.some(({ value }) => value.stake > MAX_STAKE))).toBe(true);
+    expect(generated.some(({ members }) => members.some(({ value }) => value.time >= 0x80000000))).toBe(true);
+    expect(generated.some(({ members }) => members.some(({ value }) => value.maxFactor > FACTOR_LIMIT))).toBe(true);
+    for (const { members, min, max, electAt } of generated) {
       const config = new ConfigParams(TychoExecutor.defaultConfig);
       config.setVsetSize({ maxValidators: max, maxMainValidators: max, minValidators: min });
       config.setVsetStakeConfig({ minStake: MIN_STAKE, maxStake: MAX_STAKE,
@@ -104,7 +109,6 @@ describe("Elector election differential", () => {
         parse: () => { throw new Error("not used by this test"); },
       });
       for (const member of members) participants.set(member.pubkey, member.value);
-      const electAt = 100000 + index;
       await blockchain.setShardAccount(ELECTOR_ADDR, createShardAccount({
         address: ELECTOR_ADDR, balance: toNano(500), code, workchain: -1,
         data: beginCell().store(storeElectorData({
