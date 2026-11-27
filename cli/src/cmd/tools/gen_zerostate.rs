@@ -2563,15 +2563,25 @@ mod launch_flow_test {
     use tycho_executor::{Executor, ExecutorOutput, ExecutorParams, LoadMessage, ParsedConfig};
     use tycho_types::abi::{AbiValue, AbiVersion, FromAbi, WithAbiType};
 
-    fn executor_params(now: u32) -> ExecutorParams {
-        ExecutorParams {
+    fn executor_params(config: &BlockchainConfig, now: u32) -> Result<ExecutorParams> {
+        let capabilities = config.get_global_version()?.capabilities;
+        Ok(ExecutorParams {
             block_unixtime: now,
+            disable_delete_frozen_accounts: true,
+            full_body_in_bounced: capabilities.contains(GlobalCapability::CapFullBodyInBounced),
+            charge_action_fees_on_fail: true,
+            strict_extra_currency: true,
+            authority_marks_enabled: capabilities.contains(GlobalCapability::CapSuspendByMarks),
             vm_modifiers: tycho_vm::BehaviourModifiers {
-                signature_with_id: Some(-239),
+                strict_ed25519_keys: true,
+                signature_with_id: capabilities
+                    .contains(GlobalCapability::CapSignatureWithId)
+                    .then_some(-239),
+                enable_signature_domains: capabilities.contains(GlobalCapability::CapSignatureDomain),
                 ..Default::default()
             },
             ..Default::default()
-        }
+        })
     }
 
     fn config_from_account(state: &ShardAccount) -> Result<BlockchainConfig> {
@@ -2587,7 +2597,7 @@ mod launch_flow_test {
         now: u32,
     ) -> Result<ExecutorOutput> {
         let parsed = ParsedConfig::parse(config.clone(), now)?;
-        Executor::new(&executor_params(now), &parsed)
+        Executor::new(&executor_params(config, now)?, &parsed)
             .begin_ordinary(address, false, message, state)?
             .commit()
             .map_err(Into::into)
@@ -2601,7 +2611,7 @@ mod launch_flow_test {
         kind: TickTock,
     ) -> Result<ExecutorOutput> {
         let parsed = ParsedConfig::parse(config.clone(), now)?;
-        Executor::new(&executor_params(now), &parsed)
+        Executor::new(&executor_params(config, now)?, &parsed)
             .begin_tick_tock(address, kind, state)?
             .commit()
             .map_err(Into::into)
@@ -2648,8 +2658,6 @@ mod launch_flow_test {
         let mut genesis = ZerostateConfig::default();
         genesis.global_id = -239;
         genesis.config_public_key = Some(master.public_key);
-        genesis.minter_public_key = Some(master.public_key);
-        genesis.params.set_minter_address(&HashBytes([0; 32]))?;
         genesis.validators = validators[..4].iter().map(|v| v.public_key).collect();
         genesis.prepare_config_params(NOW)?;
         genesis.add_required_accounts()?;
@@ -2668,6 +2676,7 @@ mod launch_flow_test {
         let (_, mut config_state) = accounts.get(&config_hash)?.context("missing config account")?;
         let (_, mut elector_state) = accounts.get(&elector_hash)?.context("missing elector account")?;
         let initial = config_from_account(&config_state)?;
+        validate_config_candidate(&initial, None, NOW)?;
         let global = initial.get_global_version()?;
         assert!(global.capabilities.contains(GlobalCapability::CapSignatureWithId));
         let context = SignatureContext { global_id: -239, capabilities: global.capabilities };
@@ -2678,14 +2687,14 @@ mod launch_flow_test {
             &config_addr,
             crate::cmd::tools::bc::Action::SubmitParam {
                 index: 3,
-                value: CellBuilder::build_from(42u32)?,
+                value: CellBuilder::build_from(HashBytes([42; 32]))?,
             },
             &master,
             context,
             60,
         )?;
         let parsed = ParsedConfig::parse(initial.clone(), NOW)?;
-        config_state = Executor::new(&executor_params(NOW), &parsed)
+        config_state = Executor::new(&executor_params(&initial, NOW)?, &parsed)
             .begin_ordinary(
                 &config_addr,
                 true,
@@ -2695,10 +2704,11 @@ mod launch_flow_test {
             .commit()?
             .new_state;
         let changed = config_from_account(&config_state)?;
-        assert_eq!(changed.params.get_raw_cell(3)?, Some(CellBuilder::build_from(42u32)?));
+        validate_config_candidate(&changed, Some(&initial), NOW)?;
+        assert_eq!(changed.get_fee_collector_address()?, HashBytes([42; 32]));
 
         let raw = crate::util::config::ConfigContract::create_proposal_raw_content(
-            3,
+            40,
             Some(CellBuilder::build_from(43u32)?),
             None,
         );
@@ -2765,6 +2775,7 @@ mod launch_flow_test {
             &config_addr, &config_state, next_message, &changed, first.elect_close,
         )?.new_state;
         let with_next = config_from_account(&config_state)?;
+        validate_config_candidate(&with_next, Some(&changed), first.elect_close)?;
         let next = with_next.params.get::<ConfigParam36>()?.context("no next vset")?;
         assert_eq!(next.list.len(), 13);
         elector_state = tick(
@@ -2775,6 +2786,7 @@ mod launch_flow_test {
             &config_addr, &config_state, &with_next, next.utime_since, TickTock::Tock,
         )?.new_state;
         let rotated = config_from_account(&config_state)?;
+        validate_config_candidate(&rotated, Some(&with_next), next.utime_since)?;
         let rotated_vset = rotated.params.get::<ConfigParam34>()?.unwrap();
         assert_eq!(rotated_vset.list.len(), 13);
 
@@ -2807,10 +2819,11 @@ mod launch_flow_test {
             )?.new_state;
         }
         let accepted = config_from_account(&config_state)?;
+        validate_config_candidate(&accepted, Some(&rotated), next.utime_since + 1)?;
         let account = config_state.load_account()?.context("missing config account")?;
         let pending = crate::util::config::ConfigContract(&account).get_proposal(&proposal_hash)?;
         anyhow::ensure!(
-            accepted.params.get_raw_cell(3)? == Some(CellBuilder::build_from(43u32)?),
+            accepted.params.get_raw_cell(40)? == Some(CellBuilder::build_from(43u32)?),
             "proposal not accepted after second vset: {pending:?}"
         );
         assert!(crate::util::config::ConfigContract(&account).get_proposal(&proposal_hash)?.is_none());
@@ -2849,6 +2862,7 @@ mod launch_flow_test {
             &config_addr, &config_state, next_message, &accepted, second.elect_close,
         )?.new_state;
         let with_second_next = config_from_account(&config_state)?;
+        validate_config_candidate(&with_second_next, Some(&accepted), second.elect_close)?;
         let second_next = with_second_next.params.get::<ConfigParam36>()?.context("no second next vset")?;
         elector_state = tick(
             &elector_addr, &elector_state, &with_second_next, second.elect_close + 1, TickTock::Tick,
@@ -2862,6 +2876,7 @@ mod launch_flow_test {
             TickTock::Tock,
         )?.new_state;
         let second_rotated = config_from_account(&config_state)?;
+        validate_config_candidate(&second_rotated, Some(&with_second_next), second_next.utime_since)?;
         assert!(second_rotated.params.get::<ConfigParam36>()?.is_none());
         elector_state = tick(
             &elector_addr,
