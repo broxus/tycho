@@ -428,6 +428,16 @@ describe("Config P7 governance regression harness", () => {
     expect((await getters().getParams()).getRaw(11)).toEqualCell(original);
   });
 
+  it("rejects a proposal to replace the master key with a weak key", async () => {
+    const proposal = await createProposal({
+      paramIdx: PARAM_IDX_OWN_PUBKEY,
+      paramValue: beginCell().storeUint(0, 256).endCell(),
+      isCritical: true,
+    });
+    expect(responseTag(proposal.tx)).toBe(ANSWER_TAG_PROPOSAL_INVALID_VALUE);
+    expect(await getStoredProposal(proposal.hash)).toBeNull();
+  });
+
   it("acknowledges a proposal when configured storage prices are zero", async () => {
     params.setRaw(11, makeCandidate010VotingSetup(true));
     blockchain.setConfig(params.toCell());

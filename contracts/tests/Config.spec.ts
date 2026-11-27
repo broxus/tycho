@@ -457,6 +457,26 @@ describe("Config", () => {
       .toEqualCell(original);
   });
 
+  it("rejects a weak replacement master key", async () => {
+    const original = (await getters(blockchain, config).getData()).publicKey;
+    for (const weakKey of [0n, 1n << 248n]) {
+      const seqno = (await getters(blockchain, config).getData()).seqno;
+      const signed = beginCell().storeUint(0x50624b21, 32)
+        .storeUint(seqno, 32).storeUint(0xffffffff, 32)
+        .storeUint(weakKey, 256).endCell();
+      const body = beginCell()
+        .storeBuffer(sign(signed.hash(), masterKey.secretKey))
+        .storeSlice(signed.asSlice()).endCell();
+      const tx = await config.receiveMessage({
+        info: { type: "external-in", dest: CONFIG_ADDR, importFee: 0n }, body,
+      });
+      assert(tx.description.type === "generic");
+      assert(tx.description.computePhase.type === "vm");
+      expect(tx.description.computePhase.exitCode).toBe(42);
+      expect((await getters(blockchain, config).getData()).publicKey).toBe(original);
+    }
+  });
+
   it("requires the network signature id for master messages when enabled", async () => {
     params.setSignatureModifiers({ signatureWithId: true, signatureDomain: false });
     blockchain.setConfig(params.toCell());

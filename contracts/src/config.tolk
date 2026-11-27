@@ -527,6 +527,9 @@ fun CheckedProposal.prepare(
             return CheckedProposal { paramIdx: null, paramValue: null };
         }
     }
+    if (content.paramIdx == PARAM_IDX_OWN_PUBKEY && !isValidMasterPublicKey(content.paramValue)) {
+        return CheckedProposal { paramIdx: null, paramValue: null };
+    }
 
     // Check current value hash if the proposal expects a specific value to be changed.
     val currentValue = configDict.iDictGetRefOrNull(PARAM_KEY_LEN, content.paramIdx);
@@ -599,8 +602,10 @@ fun executeAction(mutate data: Storage, op: int, body: slice) {
     match (op) {
         // Update dictator pubkey.
         CONFIG_OP_SET_OWN_PUBKEY => {
-            data.publicKey = body.loadUint(256);
+            val newPubkey = body.loadUint(256);
             body.assertEnd();
+            assert(!isSmallOrderEd25519Key(newPubkey), 42);
+            data.publicKey = newPubkey;
         }
         // Change config code.
         CONFIG_OP_SET_CONFIG_CODE => {
@@ -638,6 +643,15 @@ fun isValidConfigAddressValue(value: cell): bool {
     val cs = value.beginParse();
     val (bits, refs) = cs.remainingBitsAndRefsCount();
     return workchain == MASTERCHAIN && bits == 256 && refs == 0 && cs.preloadUint(256) == addrHash;
+}
+
+fun isValidMasterPublicKey(value: cell?): bool {
+    if (value == null) {
+        return false;
+    }
+    val cs = value!.beginParse();
+    val (bits, refs) = cs.remainingBitsAndRefsCount();
+    return bits == 256 && refs == 0 && !isSmallOrderEd25519Key(cs.preloadUint(256));
 }
 
 /// Preserve enough gas for a master action even if governance changes p20.
@@ -778,6 +792,10 @@ fun registerVotingProposal(ttl: int, rawContent: cell, isCritical: bool, msgValu
     }
     if (content.paramIdx == PARAM_IDX_MC_GAS_PRICES
         && (content.paramValue == null || !isSafeMasterchainGasPrices(content.paramValue!))) {
+        errorCode = ANSWER_TAG_PROPOSAL_INVALID_VALUE;
+    }
+    if (content.paramIdx == PARAM_IDX_OWN_PUBKEY
+        && !isValidMasterPublicKey(content.paramValue)) {
         errorCode = ANSWER_TAG_PROPOSAL_INVALID_VALUE;
     }
 
