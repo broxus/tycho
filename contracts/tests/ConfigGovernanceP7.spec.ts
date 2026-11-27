@@ -275,6 +275,29 @@ describe("Config P7 governance regression harness", () => {
     expect(await getStoredProposal(proposal.hash)).not.toBeNull();
   });
 
+  it("does not execute a proposal that points config parameter zero elsewhere", async () => {
+    const original = (await getters().getParams()).getRaw(0);
+    const proposal = await createProposal({
+      paramIdx: 0,
+      paramValue: beginCell().storeUint(0, 256).endCell(),
+      isCritical: true,
+    });
+    expect(responseTag(proposal.tx)).toBe(ANSWER_TAG_PROPOSAL_CREATED);
+    const data = await getters().getData();
+    const key = bufferToBigInt(proposal.hash);
+    const stored = data.proposals.get(key)!;
+    stored.weightRemaining = 0n;
+    stored.wins = 3;
+    data.proposals.set(key, stored);
+    await replaceConfigData(data);
+
+    const tx = await sendVote(makeVoteBody(
+      initialRound.keyPairs[0], 0, proposal.hash, initialRound.cell.hash(),
+    ));
+    expectNotAborted(tx);
+    expect((await getters().getParams()).getRaw(0)).toEqualCell(original!);
+  });
+
   const specialProposalCases: Array<{
     name: string;
     paramIdx: number;

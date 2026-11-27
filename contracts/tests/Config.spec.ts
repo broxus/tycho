@@ -9,7 +9,7 @@ import {
 } from "@ton/sandbox";
 import "@ton/test-utils";
 import { compile } from "@ton/blueprint";
-import { getSecureRandomBytes, KeyPair, keyPairFromSeed } from "@ton/crypto";
+import { getSecureRandomBytes, KeyPair, keyPairFromSeed, sign } from "@ton/crypto";
 import { TychoExecutor } from "@tychosdk/emulator";
 import { createHash } from "crypto";
 
@@ -283,6 +283,32 @@ describe("Config", () => {
       }),
     ).rejects.toMatchObject({ exitCode: 34 } satisfies Partial<EmulationError>);
     expect((await getters(blockchain, config).getData()).seqno).toBe(0);
+  });
+
+  it("rejects a master action that points config parameter zero elsewhere", async () => {
+    const invalidAddress = beginCell().storeUint(0, 256).endCell();
+    const signedBody = beginCell()
+      .storeUint(0x43665021, 32)
+      .storeUint(0, 32)
+      .storeUint(0xffffffff, 32)
+      .storeInt(0, 32)
+      .storeRef(invalidAddress)
+      .endCell();
+    const body = beginCell()
+      .storeBuffer(sign(signedBody.hash(), masterKey.secretKey))
+      .storeSlice(signedBody.asSlice())
+      .endCell();
+    const original = (await getters(blockchain, config).getParams()).getRaw(0);
+
+    const tx = await config.receiveMessage({
+      info: { type: "external-in", dest: CONFIG_ADDR, importFee: 0n },
+      body,
+    });
+    assert(tx.description.type === "generic");
+    assert(tx.description.computePhase.type === "vm");
+    expect(tx.description.computePhase.exitCode).toBe(42);
+    expect((await getters(blockchain, config).getParams()).getRaw(0))
+      .toEqualCell(original!);
   });
 });
 

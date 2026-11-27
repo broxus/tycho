@@ -529,6 +529,12 @@ fun CheckedProposal.prepare(
 ) {
     val content = rawContent.load();
 
+    if (content.paramIdx == 0) {
+        if (content.paramValue == null || !isValidConfigAddressValue(content.paramValue!)) {
+            return CheckedProposal { paramIdx: null, paramValue: null };
+        }
+    }
+
     // Check current value hash if the proposal expects a specific value to be changed.
     val currentValue = configDict.iDictGetRefOrNull(PARAM_KEY_LEN, content.paramIdx);
     val currentHash = (currentValue == null) ? 0 as uint256 : currentValue!.hash();
@@ -622,12 +628,21 @@ fun executeAction(mutate data: Storage, op: int, body: slice) {
             // TODO: Make this ref optional to allow removing config params.
             val value = body.loadRef();
             body.assertEnd();
+            assert(index != 0 || isValidConfigAddressValue(value), 42);
             (data.configRoot as dict).iDictSetRef(32, index, value);
         }
         else => {
             assert(op == 0, 32);
         }
     }
+}
+
+/// Param 0 must identify this config contract in the masterchain.
+fun isValidConfigAddressValue(value: cell): bool {
+    val (workchain, addrHash) = contract.getAddress().getWorkchainAndHash();
+    val cs = value.beginParse();
+    val (bits, refs) = cs.remainingBitsAndRefsCount();
+    return workchain == MASTERCHAIN && bits == 256 && refs == 0 && cs.preloadUint(256) == addrHash;
 }
 
 /// Sends a message with a new code to the current elector contract.
