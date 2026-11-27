@@ -3,13 +3,15 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use tycho_block_util::config::build_elections_data_to_sign;
+use tycho_crypto::ed25519;
 use tycho_types::models::{
-    BlockId, BlockIdShort, BlockchainConfig, GlobalVersion, ShardAccount, StdAddr,
+    BlockId, BlockIdShort, BlockchainConfig, GlobalVersion, ShardAccount, SignatureContext, StdAddr,
 };
 use tycho_types::prelude::*;
 use tycho_util::{FastHashSet, serde_helpers};
 
-use crate::error::ServerResult;
+use crate::error::{ServerError, ServerResult};
 use crate::mempool;
 
 #[tarpc::service]
@@ -302,6 +304,51 @@ pub struct ElectionsPayloadRequest {
     pub capabilities: u64,
 }
 
+impl ElectionsPayloadRequest {
+    pub fn ensure_matches_network(
+        &self,
+        network: &ParsedBlockchainConfigResponse,
+    ) -> ServerResult<()> {
+        let capabilities = network
+            .config
+            .get_global_version()
+            .map_err(|e| ServerError::new(format!("invalid global version: {e}")))?
+            .capabilities;
+        if self.global_id != network.global_id || self.capabilities != capabilities.into_inner() {
+            return Err(ServerError::new("election signing context differs from the network"));
+        }
+        Ok(())
+    }
+
+    pub fn sign_for_network(
+        &self,
+        keypair: &ed25519::KeyPair,
+        network: &ParsedBlockchainConfigResponse,
+    ) -> ServerResult<ElectionsPayloadResponse> {
+        self.ensure_matches_network(network)?;
+        if keypair.public_key.as_bytes() != self.public_key.as_array() {
+            return Err(ServerError::new("no validator key found for the specified public key"));
+        }
+        let data = build_elections_data_to_sign(
+            self.election_id,
+            self.stake_factor,
+            &self.address,
+            &self.adnl_addr,
+        );
+        let data = SignatureContext {
+            global_id: self.global_id,
+            capabilities: self.capabilities.into(),
+        }
+        .apply(&data);
+        let signature = keypair.sign_raw(&data);
+        Ok(ElectionsPayloadResponse {
+            data: data.into_owned().into(),
+            public_key: HashBytes(keypair.public_key.to_bytes()),
+            signature: Box::new(signature),
+        })
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ElectionsPayloadResponse {
     // TODO: Add `serde(with = "base64")`
@@ -380,4 +427,44 @@ pub struct PeerInfo {
     pub address_list: Vec<String>,
     pub created_at: u32,
     pub expires_at: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use tycho_types::models::{GlobalCapabilities, GlobalCapability};
+
+    use super::*;
+
+    #[test]
+    fn election_signing_context_must_match_observed_network() -> anyhow::Result<()> {
+        let mut config = BlockchainConfig::new_empty(HashBytes([0x55; 32]));
+        let capabilities = GlobalCapabilities::new(GlobalCapability::CapSignatureWithId as u64);
+        config.params.set_global_version(&GlobalVersion {
+            version: 100,
+            capabilities,
+        })?;
+        let network = ParsedBlockchainConfigResponse {
+            global_id: -239,
+            mc_seqno: 1,
+            gen_utime: 1_700_000_000,
+            config,
+        };
+        let keypair = ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
+        let mut request = ElectionsPayloadRequest {
+            election_id: 1,
+            address: HashBytes([0xaa; 32]),
+            stake_factor: 0x1_0000,
+            public_key: HashBytes(keypair.public_key.to_bytes()),
+            adnl_addr: HashBytes([0xbb; 32]),
+            global_id: -239,
+            capabilities: capabilities.into_inner(),
+        };
+        assert!(request.sign_for_network(&keypair, &network).is_ok());
+        request.global_id = 0;
+        assert!(request.sign_for_network(&keypair, &network).is_err());
+        request.global_id = -239;
+        request.capabilities = 0;
+        assert!(request.sign_for_network(&keypair, &network).is_err());
+        Ok(())
+    }
 }

@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use tarpc::server::Channel;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
-use tycho_block_util::config::build_elections_data_to_sign;
 use tycho_block_util::state::{RefMcStateHandle, ShardStateStuff};
 use tycho_core::block_strider::{StateSubscriber, StateSubscriberContext};
 use tycho_core::blockchain_rpc::BlockchainRpcClient;
@@ -26,7 +25,7 @@ use tycho_network::{
 use tycho_types::cell::Lazy;
 use tycho_types::models::{
     AccountState, BlockId, DepthBalanceInfo, Message, OptionalAccount, ShardAccount, ShardIdent,
-    SignatureContext, StdAddr,
+    StdAddr,
 };
 use tycho_types::num::Tokens;
 use tycho_types::prelude::*;
@@ -871,30 +870,17 @@ impl proto::ControlServer for ControlServer {
             ));
         };
 
-        if keypair.public_key.as_bytes() != req.public_key.as_array() {
-            return Err(ServerError::new(
-                "no validator key found for the specified public key",
-            ));
-        }
-
-        let data = build_elections_data_to_sign(
-            req.election_id,
-            req.stake_factor,
-            &req.address,
-            &req.adnl_addr,
-        );
-        let data = SignatureContext {
-            global_id: req.global_id,
-            capabilities: req.capabilities.into(),
-        }
-        .apply(&data);
-        let signature = keypair.sign_raw(&data);
-
-        Ok(proto::ElectionsPayloadResponse {
-            data: data.into_owned().into(),
-            public_key: HashBytes(keypair.public_key.to_bytes()),
-            signature: Box::new(signature),
-        })
+        let response = self
+            .inner
+            .config_response
+            .load()
+            .as_deref()
+            .cloned()
+            .ok_or_else(|| ServerError::new("not ready"))?;
+        let network = response
+            .parse()
+            .map_err(|e| ServerError::new(format!("invalid blockchain config: {e}")))?;
+        req.sign_for_network(keypair, &network)
     }
 
     async fn mempool_dump_bans(
