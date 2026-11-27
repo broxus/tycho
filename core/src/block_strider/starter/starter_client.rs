@@ -3,6 +3,7 @@ use std::fs::File;
 use anyhow::Result;
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
+use tycho_network::PeerId;
 use tycho_types::models::BlockId;
 
 #[cfg(feature = "s3")]
@@ -19,6 +20,15 @@ pub(crate) trait StarterClient: Send + Sync + 'static {
         kind: PersistentStateKind,
     ) -> Result<FoundState<'a>>;
 
+    async fn find_persistent_state_avoiding<'a>(
+        &'a self,
+        block_id: &'a BlockId,
+        kind: PersistentStateKind,
+        _avoid_peer: Option<PeerId>,
+    ) -> Result<FoundState<'a>> {
+        self.find_persistent_state(block_id, kind).await
+    }
+
     async fn get_block_full(&self, mc_seqno: u32, block_id: &BlockId)
     -> Result<FoundBlockDataFull>;
 }
@@ -30,7 +40,19 @@ impl StarterClient for BlockchainRpcClient {
         block_id: &'a BlockId,
         kind: PersistentStateKind,
     ) -> Result<FoundState<'a>> {
-        let pending_state = self.find_persistent_state(block_id, kind).await?;
+        <Self as StarterClient>::find_persistent_state_avoiding(self, block_id, kind, None).await
+    }
+
+    async fn find_persistent_state_avoiding<'a>(
+        &'a self,
+        block_id: &'a BlockId,
+        kind: PersistentStateKind,
+        avoid_peer: Option<PeerId>,
+    ) -> Result<FoundState<'a>> {
+        let pending_state =
+            BlockchainRpcClient::find_persistent_state_avoiding(self, block_id, kind, avoid_peer)
+                .await?;
+        let source = Some(pending_state.neighbour.clone());
 
         let split_depth = pending_state.split_depth;
         let parts = pending_state
@@ -43,6 +65,7 @@ impl StarterClient for BlockchainRpcClient {
         let pending_state_for_part = pending_state.clone();
 
         Ok(FoundState {
+            source,
             split_depth,
             parts,
             download: Box::new(move |output| {
@@ -90,6 +113,7 @@ pub struct FoundBlockDataFull {
 }
 
 pub struct FoundState<'a> {
+    pub source: Option<crate::overlay_client::Neighbour>,
     pub split_depth: u8,
     pub parts: Vec<FoundStatePart>,
     pub download: Box<DownloadFn<'a>>,
@@ -229,6 +253,7 @@ mod s3 {
             let info_for_part = info.clone();
 
             Ok(FoundState {
+                source: None,
                 split_depth: info.split_depth,
                 parts: info
                     .parts
@@ -364,6 +389,19 @@ mod s3 {
             self.hybrid_call(
                 |primary| primary.find_persistent_state(block_id, kind),
                 |secondary| secondary.find_persistent_state(block_id, kind),
+            )
+            .await
+        }
+
+        async fn find_persistent_state_avoiding<'a>(
+            &'a self,
+            block_id: &'a BlockId,
+            kind: PersistentStateKind,
+            avoid_peer: Option<PeerId>,
+        ) -> Result<FoundState<'a>> {
+            self.hybrid_call(
+                |primary| primary.find_persistent_state_avoiding(block_id, kind, avoid_peer),
+                |secondary| secondary.find_persistent_state_avoiding(block_id, kind, avoid_peer),
             )
             .await
         }

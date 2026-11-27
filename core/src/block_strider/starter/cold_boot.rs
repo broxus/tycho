@@ -15,6 +15,7 @@ use tycho_block_util::queue::QueueDiffStuff;
 use tycho_block_util::state::{
     RefMcStateHandle, ShardStateStuff, check_zerostate_proof, prepare_master_state_proof,
 };
+use tycho_network::PeerId;
 use tycho_storage::fs::FileBuilder;
 use tycho_types::models::*;
 use tycho_types::prelude::*;
@@ -24,10 +25,10 @@ use tycho_util::sync::rayon_run;
 use tycho_util::time::now_sec;
 
 use super::starter_client::PersistentStateDownloadBudget;
-use super::{ColdBootType, StarterInner, ZerostateProvider};
+use super::{ColdBootType, QueueStateHandler, StarterInner, ZerostateProvider};
 use crate::block_strider::{CheckProof, ProofChecker};
 use crate::blockchain_rpc::BlockchainRpcClient;
-use crate::overlay_client::{PunishReason, QueryResponseHandle};
+use crate::overlay_client::{Neighbour, PunishReason, QueryResponseHandle};
 use crate::proto::blockchain::{KeyBlockProof, ZerostateProof};
 use crate::storage::shard_state::{RawImportSession, StoreStateRawError};
 use crate::storage::{
@@ -1031,15 +1032,22 @@ impl StarterInner {
         }
 
         // Try download the state
+        let mut avoid_peer = None;
         for attempt in 0..MAX_PERSISTENT_STATE_RETRIES {
             let mut bundle = match self
-                .download_persistent_state_bundle(block_id, PersistentStateKind::Shard, &state_file)
+                .download_persistent_state_bundle(
+                    block_id,
+                    PersistentStateKind::Shard,
+                    &state_file,
+                    &mut avoid_peer,
+                )
                 .await
             {
                 Ok(bundle) => bundle,
                 Err(e) => {
                     tracing::error!(attempt, "failed to download persistent shard state: {e:?}");
                     remove_downloaded_state_files().await;
+                    tokio::time::sleep(persistent_state_retry_delay(attempt)).await;
                     continue;
                 }
             };
@@ -1072,7 +1080,9 @@ impl StarterInner {
                     tracing::error!("failed to store shard state file: {e:?}");
                     match e.downcast_ref::<StoreStateRawError>() {
                         Some(StoreStateRawError::BeforeApply(_)) => {
+                            avoid_peer = punish_invalid_state(bundle.source.as_ref(), &e);
                             remove_downloaded_state_files().await;
+                            tokio::time::sleep(persistent_state_retry_delay(attempt)).await;
                             continue;
                         }
                         _ => {
@@ -1243,7 +1253,7 @@ impl StarterInner {
         let state_file_path = state_file.path().to_owned();
 
         // NOTE: Intentionally dont spawn yet
-        let remove_state_file = async move {
+        let remove_state_file = || async {
             if let Err(e) = tokio::fs::remove_file(&state_file_path).await
                 && e.kind() != std::io::ErrorKind::NotFound
             {
@@ -1266,27 +1276,49 @@ impl StarterInner {
             }
         };
 
+        let mut avoid_peer = None;
         for attempt in 0..MAX_PERSISTENT_STATE_RETRIES {
-            let file = match self
-                .download_persistent_state_file(block_id, PersistentStateKind::Queue, &state_file)
+            let (file, source) = match self
+                .download_persistent_state_file(
+                    block_id,
+                    PersistentStateKind::Queue,
+                    &state_file,
+                    &mut avoid_peer,
+                )
                 .await
             {
                 Ok(file) => file,
                 Err(e) => {
                     tracing::error!(attempt, "failed to download persistent queue state: {e:?}");
+                    remove_state_file().await;
+                    tokio::time::sleep(persistent_state_retry_delay(attempt)).await;
                     continue;
                 }
             };
 
-            self.queue_state_handler
-                .import_from_file(top_update, file, block_id)
-                .await?;
+            match import_queue_state_attempt(
+                self.queue_state_handler.as_ref(),
+                top_update,
+                file,
+                block_id,
+                source.as_ref(),
+            )
+            .await
+            {
+                QueueStateImport::Accepted => {}
+                QueueStateImport::Retry(peer) => {
+                    avoid_peer = peer;
+                    remove_state_file().await;
+                    tokio::time::sleep(persistent_state_retry_delay(attempt)).await;
+                    continue;
+                }
+            }
 
             try_save_persistent(block_handle, state_file)
                 .await
                 .context("failed to store persistent queue state")?;
 
-            remove_state_file.await;
+            remove_state_file().await;
 
             tracing::info!("using the downloaded queue state");
             return Ok(());
@@ -1300,15 +1332,16 @@ impl StarterInner {
         block_id: &BlockId,
         kind: PersistentStateKind,
         state_file: &FileBuilder,
-    ) -> Result<File> {
+        avoid_peer: &mut Option<PeerId>,
+    ) -> Result<(File, Option<Neighbour>)> {
         let mut bundle = self
-            .download_persistent_state_bundle(block_id, kind, state_file)
+            .download_persistent_state_bundle(block_id, kind, state_file, avoid_peer)
             .await?;
         anyhow::ensure!(
             bundle.parts.is_empty(),
             "single-file persistent state download received split bundle"
         );
-        bundle.main.read(true).open()
+        Ok((bundle.main.read(true).open()?, bundle.source))
     }
 
     async fn download_persistent_state_bundle(
@@ -1316,6 +1349,7 @@ impl StarterInner {
         block_id: &BlockId,
         kind: PersistentStateKind,
         state_file: &FileBuilder,
+        avoid_peer: &mut Option<PeerId>,
     ) -> Result<DownloadedPersistentStateBundle> {
         let bundle_limit = self.blockchain_rpc_client.persistent_state_size_limit();
         let mut temp_file = state_file.with_extension("temp");
@@ -1336,6 +1370,7 @@ impl StarterInner {
                             main: state_file.clone(),
                             parts: Vec::new(),
                             split_depth: 0,
+                            source: None,
                         });
                     }
                     Err(e) => {
@@ -1386,26 +1421,28 @@ impl StarterInner {
                 }
             }
 
-            let mut pending_state = client.find_persistent_state(block_id, kind).await?;
+            let mut pending_state = client
+                .find_persistent_state_avoiding(block_id, kind, *avoid_peer)
+                .await?;
+            let source = pending_state.source.clone();
             // the starter client is trait-based, so keep this boundary check for non-RPC providers
-            match kind {
-                PersistentStateKind::Shard => {
-                    validate_persistent_state_split_metadata(
-                        block_id.shard,
-                        pending_state.split_depth,
-                        pending_state.parts.iter().map(|part| part.prefix),
-                    )?;
-                }
+            let validation = match kind {
+                PersistentStateKind::Shard => validate_persistent_state_split_metadata(
+                    block_id.shard,
+                    pending_state.split_depth,
+                    pending_state.parts.iter().map(|part| part.prefix),
+                ),
                 PersistentStateKind::Queue => {
-                    anyhow::ensure!(
-                        pending_state.split_depth == 0,
-                        "unexpected split depth for persistent queue"
-                    );
-                    anyhow::ensure!(
-                        pending_state.parts.is_empty(),
-                        "unexpected parts for persistent queue"
-                    );
+                    if pending_state.split_depth != 0 || !pending_state.parts.is_empty() {
+                        Err(anyhow::anyhow!("unexpected split persistent queue state"))
+                    } else {
+                        Ok(())
+                    }
                 }
+            };
+            if let Err(e) = validation {
+                *avoid_peer = punish_invalid_state(source.as_ref(), &e);
+                return Err(e);
             }
             let remote_meta = PersistentStateMeta::new(
                 pending_state.split_depth,
@@ -1431,7 +1468,9 @@ impl StarterInner {
 
             if is_downloaded_persistent_state_ready(state_file, &remote_meta) {
                 downloaded_persistent_state_bundle_size(state_file, &remote_meta, bundle_limit)?;
-                return Ok(downloaded_persistent_state_bundle(state_file, &remote_meta));
+                let mut bundle = downloaded_persistent_state_bundle(state_file, &remote_meta);
+                bundle.source = source;
+                return Ok(bundle);
             }
 
             let existing_size =
@@ -1487,7 +1526,9 @@ impl StarterInner {
                     "persistent state bundle accounting mismatch: files={actual_size}, budget={}",
                     budget.used()
                 );
-                return Ok(downloaded_persistent_state_bundle(state_file, &remote_meta));
+                let mut bundle = downloaded_persistent_state_bundle(state_file, &remote_meta);
+                bundle.source = source;
+                return Ok(bundle);
             }
 
             // NOTE: File will be loaded on the next iteration of the loop.
@@ -1545,6 +1586,7 @@ fn downloaded_persistent_state_bundle(
         main: state_file.clone(),
         parts: downloaded_persistent_state_part_files(state_file, meta),
         split_depth: meta.split_depth,
+        source: None,
     }
 }
 
@@ -1593,9 +1635,77 @@ async fn remove_downloaded_persistent_state_files(
 
 #[cfg(test)]
 mod resource_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use tycho_storage::fs::Dir;
 
     use super::*;
+
+    struct RejectFirstState(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl QueueStateHandler for RejectFirstState {
+        async fn import_from_file(
+            &self,
+            _top_update: &OutMsgQueueUpdates,
+            _file: File,
+            _block_id: &BlockId,
+        ) -> Result<()> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                anyhow::bail!("invalid queue state")
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_queue_state_retries_with_peer_penalty() -> Result<()> {
+        let handler = RejectFirstState(AtomicUsize::new(0));
+        let bad_peer = Neighbour::new(PeerId([1; 32]), u32::MAX, &Duration::from_millis(100));
+        let good_peer = Neighbour::new(PeerId([2; 32]), u32::MAX, &Duration::from_millis(100));
+        let bad_score = bad_peer.get_stats().score;
+        let top_update = OutMsgQueueUpdates {
+            diff_hash: HashBytes::ZERO,
+            tail_len: 0,
+        };
+        let block_id = BlockId {
+            shard: ShardIdent::MASTERCHAIN,
+            seqno: 1,
+            root_hash: HashBytes::ZERO,
+            file_hash: HashBytes::ZERO,
+        };
+        let file = tempfile::tempfile()?;
+        let avoid = match import_queue_state_attempt(
+            &handler,
+            &top_update,
+            file,
+            &block_id,
+            Some(&bad_peer),
+        )
+        .await
+        {
+            QueueStateImport::Retry(peer) => peer,
+            QueueStateImport::Accepted => anyhow::bail!("bad peer was accepted"),
+        };
+        assert_eq!(avoid, Some(*bad_peer.peer_id()));
+        assert!(bad_peer.get_stats().score < bad_score);
+        assert!(persistent_state_retry_delay(0) > Duration::ZERO);
+        assert!(persistent_state_retry_delay(usize::MAX) <= Duration::from_secs(2));
+
+        assert!(matches!(
+            import_queue_state_attempt(
+                &handler,
+                &top_update,
+                tempfile::tempfile()?,
+                &block_id,
+                Some(&good_peer),
+            )
+            .await,
+            QueueStateImport::Accepted
+        ));
+        assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
 
     #[test]
     fn key_block_retry_delay_remains_bounded_after_transient_failures() {
@@ -1646,6 +1756,7 @@ struct DownloadedPersistentStateBundle {
     main: FileBuilder,
     parts: Vec<(u64, FileBuilder)>,
     split_depth: u8,
+    source: Option<Neighbour>,
 }
 
 async fn download_block_proof_task(
@@ -1808,4 +1919,35 @@ fn key_block_retry_delay(failures: usize) -> Duration {
     Duration::from_secs(1 << failures.saturating_sub(1).min(5))
 }
 const MAX_PERSISTENT_STATE_RETRIES: usize = 10;
+fn persistent_state_retry_delay(attempt: usize) -> Duration {
+    Duration::from_millis(100 << attempt.min(4))
+}
+
+fn punish_invalid_state(source: Option<&Neighbour>, error: &anyhow::Error) -> Option<PeerId> {
+    let source = source?;
+    tracing::warn!(peer_id = %source.peer_id(), ?error, "punishing invalid persistent state source");
+    source.punish(PunishReason::Malicious);
+    Some(*source.peer_id())
+}
+
+enum QueueStateImport {
+    Accepted,
+    Retry(Option<PeerId>),
+}
+
+async fn import_queue_state_attempt(
+    handler: &dyn QueueStateHandler,
+    top_update: &OutMsgQueueUpdates,
+    file: File,
+    block_id: &BlockId,
+    source: Option<&Neighbour>,
+) -> QueueStateImport {
+    match handler.import_from_file(top_update, file, block_id).await {
+        Ok(()) => QueueStateImport::Accepted,
+        Err(e) => {
+            tracing::warn!("rejected persistent queue state: {e:?}");
+            QueueStateImport::Retry(punish_invalid_state(source, &e))
+        }
+    }
+}
 const MAX_ZEROSTATE_PROOF_RETRIES: usize = 10;

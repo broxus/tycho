@@ -514,17 +514,33 @@ impl BlockchainRpcClient {
         block_id: &BlockId,
         kind: PersistentStateKind,
     ) -> Result<PendingPersistentState, Error> {
+        self.find_persistent_state_avoiding(block_id, kind, None)
+            .await
+    }
+
+    pub async fn find_persistent_state_avoiding(
+        &self,
+        block_id: &BlockId,
+        kind: PersistentStateKind,
+        avoid_peer: Option<tycho_network::PeerId>,
+    ) -> Result<PendingPersistentState, Error> {
         const NEIGHBOUR_COUNT: usize = 10;
         let max_download_size = self.persistent_state_download_limit()?;
 
         let history = self.inner.history.get_persistent_state_info.as_ref();
 
         // Get reliable neighbours with higher weight
-        let neighbours = self.overlay_client().neighbours().choose_multiple(
-            NEIGHBOUR_COUNT,
+        let candidates = if avoid_peer.is_some() {
+            NEIGHBOUR_COUNT + 1
+        } else {
+            NEIGHBOUR_COUNT
+        };
+        let mut neighbours = self.overlay_client().neighbours().choose_multiple(
+            candidates,
             NeighbourType::Reliable,
             history,
         );
+        prefer_other_persistent_state_peers(&mut neighbours, avoid_peer, NEIGHBOUR_COUNT);
 
         let req = match kind {
             PersistentStateKind::Shard => Request::from_tl(rpc::GetPersistentShardStateInfo {
@@ -1362,6 +1378,21 @@ fn validate_download_metadata(
     validate_download_size(size, limit)
 }
 
+fn prefer_other_persistent_state_peers(
+    neighbours: &mut Vec<Neighbour>,
+    avoid_peer: Option<tycho_network::PeerId>,
+    limit: usize,
+) {
+    if let Some(avoid_peer) = avoid_peer
+        && neighbours
+            .iter()
+            .any(|neighbour| neighbour.peer_id() != avoid_peer)
+    {
+        neighbours.retain(|neighbour| neighbour.peer_id() != avoid_peer);
+    }
+    neighbours.truncate(limit);
+}
+
 fn validate_download_chunk_size(
     overlay_client: &PublicOverlayClient,
     chunk_size: NonZeroU32,
@@ -1387,6 +1418,20 @@ mod tests {
     use tycho_util::compression::zstd_compress;
 
     use super::*;
+
+    #[test]
+    fn persistent_state_retry_prefers_another_peer() {
+        let bad = Neighbour::new(PeerId([1; 32]), u32::MAX, &Duration::from_millis(100));
+        let good = Neighbour::new(PeerId([2; 32]), u32::MAX, &Duration::from_millis(100));
+        let mut neighbours = vec![bad.clone(), good.clone()];
+        prefer_other_persistent_state_peers(&mut neighbours, Some(*bad.peer_id()), 10);
+        assert_eq!(neighbours.len(), 1);
+        assert_eq!(neighbours[0].peer_id(), good.peer_id());
+
+        let mut only_bad = vec![bad.clone()];
+        prefer_other_persistent_state_peers(&mut only_bad, Some(*bad.peer_id()), 10);
+        assert_eq!(only_bad.len(), 1);
+    }
 
     #[derive(Debug, thiserror::Error)]
     #[error("stub")]
