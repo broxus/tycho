@@ -398,8 +398,12 @@ impl CmdOnce {
         self.control.rt(args, move |client| async move {
             let config = client.get_blockchain_config().await?;
             let price_factor = config.compute_price_factor(true)?;
-            let wallet = Wallet::new(&client, &simple.as_secret(), config.signature_context,
-                simple.legacy_wallet)?;
+            let wallet = Wallet::new(
+                &client,
+                &simple.as_secret(),
+                config.signature_context,
+                simple.legacy_wallet,
+            )?;
 
             config.check_stake(*stake)?;
             let stake_factor = config.compute_stake_factor(stake_factor)?;
@@ -508,8 +512,12 @@ impl CmdRecover {
         self.control.rt(args, move |client| async move {
             let config = client.get_blockchain_config().await?;
             let price_factor = config.compute_price_factor(true)?;
-            let wallet = Wallet::new(&client, &simple.as_secret(), config.signature_context,
-                simple.legacy_wallet)?;
+            let wallet = Wallet::new(
+                &client,
+                &simple.as_secret(),
+                config.signature_context,
+                simple.legacy_wallet,
+            )?;
 
             // Find reward
             let (_, elector_data) = client.get_elector_data(&config.elector_addr).await?;
@@ -598,8 +606,12 @@ impl CmdWithdraw {
         self.control.rt(args, move |client| async move {
             let config = client.get_blockchain_config().await?;
             let price_factor = config.compute_price_factor(true)?;
-            let wallet = Wallet::new(&client, &simple.as_secret(), config.signature_context,
-                simple.legacy_wallet)?;
+            let wallet = Wallet::new(
+                &client,
+                &simple.as_secret(),
+                config.signature_context,
+                simple.legacy_wallet,
+            )?;
 
             let amount = match self.amount {
                 None => Amount::All,
@@ -707,8 +719,12 @@ impl CmdVote {
             );
 
             let price_factor = res.compute_price_factor(true)?;
-            let wallet = Wallet::new(&client, &simple.as_secret(), res.signature_context,
-                simple.legacy_wallet)?;
+            let wallet = Wallet::new(
+                &client,
+                &simple.as_secret(),
+                res.signature_context,
+                simple.legacy_wallet,
+            )?;
 
             let internal = InternalMessage {
                 to: config_address,

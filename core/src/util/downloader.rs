@@ -183,7 +183,9 @@ where
         }
     }
     drop(chunks_tx);
-    let processing_result = processing_task.await.map_err(|_e| DownloaderError::Cancelled)?;
+    let processing_result = processing_task
+        .await
+        .map_err(|_e| DownloaderError::Cancelled)?;
     if slow_download {
         return Err(DownloaderError::SlowDownload);
     }
@@ -421,7 +423,4 @@ mod tests {
             "download returned before its blocking processor stopped"
         );
     }
-
-
-
 }

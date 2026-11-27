@@ -66,14 +66,14 @@ fn write_default_config(config_path: &PathBuf, force: bool) -> Result<()> {
     }
 
     let mut config = serde_json::to_value(ZerostateConfig::default())?;
-    config["config_public_key"] = serde_json::Value::String(
-        "REPLACE_WITH_VALID_NON_SMALL_ORDER_ED25519_PUBLIC_KEY".into(),
-    );
+    config["config_public_key"] =
+        serde_json::Value::String("REPLACE_WITH_VALID_NON_SMALL_ORDER_ED25519_PUBLIC_KEY".into());
     config["global_id"] = serde_json::Value::String("REPLACE_WITH_UNIQUE_NONZERO_GLOBAL_ID".into());
     std::fs::write(config_path, serde_json::to_string_pretty(&config)?)?;
     Ok(())
 }
 
+#[cfg(test)]
 fn generate_zerostate(
     config_path: &PathBuf,
     output_path: &PathBuf,
@@ -129,7 +129,10 @@ fn generate_zerostate_with_overrides(
         .accounts
         .iter()
         .filter_map(|(address, optional)| match &optional.0 {
-            Some(Account { state: AccountState::Active(init), .. }) => init
+            Some(Account {
+                state: AccountState::Active(init),
+                ..
+            }) => init
                 .code
                 .as_ref()
                 .map(|code| (address.to_string(), *code.repr_hash())),
@@ -383,8 +386,8 @@ impl ZerostateConfig {
                 .params
                 .get_validator_count_params()?
                 .max_main_validators;
-            let total = u16::try_from(self.validators.len())
-                .context("too many genesis validators")?;
+            let total =
+                u16::try_from(self.validators.len()).context("too many genesis validators")?;
             let main = std::num::NonZeroU16::new(std::cmp::min(total, max_main_validators))
                 .context("genesis validator main count is zero")?;
             let mut validator_set = ValidatorSet {
@@ -415,10 +418,11 @@ impl ZerostateConfig {
                 .context("invalid genesis validator set")?;
 
             self.params.set::<ConfigParam34>(&validator_set)?;
-            let raw = self.params.get_raw_cell(ConfigParam34::ID)?
+            let raw = self
+                .params
+                .get_raw_cell(ConfigParam34::ID)?
                 .context("generated validator set is absent")?;
-            ValidatorSet::validate_cell(&raw)
-                .context("invalid generated validator dictionary")?;
+            ValidatorSet::validate_cell(&raw).context("invalid generated validator dictionary")?;
             let parsed = self
                 .params
                 .get::<ConfigParam34>()?
@@ -447,7 +451,10 @@ impl ZerostateConfig {
             .config_public_key
             .as_ref()
             .context("config public key is not set")?;
-        anyhow::ensure!(!config_public_key.is_weak(), "invalid or weak config master key");
+        anyhow::ensure!(
+            !config_public_key.is_weak(),
+            "invalid or weak config master key"
+        );
         let prev = self.accounts.insert(
             config_address,
             build_config_account(
@@ -759,8 +766,8 @@ fn make_default_params() -> Result<BlockchainConfigParams> {
 
     // Param 10
     params.set_critical_params(&[
-        0, 1, 2, 3, 5, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-        28, 29, 31, 32, 33, 34, 35, 36, 37, 38, 43, 50, 666,
+        0, 1, 2, 3, 5, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 28, 29,
+        31, 32, 33, 34, 35, 36, 37, 38, 43, 50, 666,
     ])?;
 
     // Param 11
@@ -1180,8 +1187,14 @@ fn build_minter_account(pubkey: &ed25519::PublicKey, address: &HashBytes) -> Res
 
     match &mut account.state {
         AccountState::Active(state_init) => {
-            let code = state_init.code.as_ref().context("legacy minter code is missing")?;
-            eprintln!("notice: deploying legacy minter_state.boc (code root {})", code.repr_hash());
+            let code = state_init
+                .code
+                .as_ref()
+                .context("legacy minter code is missing")?;
+            eprintln!(
+                "notice: deploying legacy minter_state.boc (code root {})",
+                code.repr_hash()
+            );
             // Append everything except the pubkey
             let mut data = CellBuilder::new();
             data.store_u32(0)?;
@@ -1247,14 +1260,8 @@ mod tests {
             index: 3,
             value: CellBuilder::build_from(42u32)?,
         };
-        let (message, _) = super::super::bc::create_message(
-            0,
-            &account_address,
-            action,
-            &master,
-            context,
-            60,
-        )?;
+        let (message, _) =
+            super::super::bc::create_message(0, &account_address, action, &master, context, 60)?;
         let message = CellBuilder::build_from(message.as_ref())?;
         let params = ExecutorParams {
             block_unixtime: now,
@@ -1280,14 +1287,23 @@ mod tests {
         );
         assert_eq!(rejected.exit_code, Some(34));
         let mut inspector = ExecutorInspector::default();
-        let pending = Executor::new(&params, &parsed_config)
-            .begin_ordinary_ext(&account_address, true, message, &account, Some(&mut inspector));
+        let pending = Executor::new(&params, &parsed_config).begin_ordinary_ext(
+            &account_address,
+            true,
+            message,
+            &account,
+            Some(&mut inspector),
+        );
         let output = pending
             .with_context(|| format!("config action exit code: {:?}", inspector.exit_code))?
             .commit()?;
         let updated = output.new_state.load_account()?.unwrap();
-        let updated_config = crate::util::config::ConfigContract(&updated).make_blockchain_config()?;
-        assert_eq!(updated_config.params.get_raw_cell(3)?, Some(CellBuilder::build_from(42u32)?));
+        let updated_config =
+            crate::util::config::ConfigContract(&updated).make_blockchain_config()?;
+        assert_eq!(
+            updated_config.params.get_raw_cell(3)?,
+            Some(CellBuilder::build_from(42u32)?)
+        );
 
         let new_master = ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([0x44; 32]));
         let elector_code = Boc::decode(include_bytes!("../../../res/elector_code.boc"))?;
@@ -1329,11 +1345,8 @@ mod tests {
             match index {
                 0 => assert_eq!(data.load_u256()?, HashBytes(new_master.to_bytes())),
                 1 => {
-                    let elector_hash = state
-                        .load_custom()?
-                        .unwrap()
-                        .config
-                        .get_elector_address()?;
+                    let elector_hash =
+                        state.load_custom()?.unwrap().config.get_elector_address()?;
                     let elector_address = StdAddr::new(-1, elector_hash);
                     let (_, elector) = state.load_accounts()?.get(&elector_hash)?.unwrap();
                     let upgrade = output.transaction_meta.out_msgs.first().unwrap().clone();
@@ -1341,7 +1354,10 @@ mod tests {
                         .begin_ordinary(&elector_address, false, upgrade, &elector)?
                         .commit()?;
                     let installed = installed.new_state.load_account()?.unwrap();
-                    assert_eq!(account_code_hash(installed), *Boc::decode(include_bytes!("../../../res/elector_code.boc"))?.repr_hash());
+                    assert_eq!(
+                        account_code_hash(installed),
+                        *Boc::decode(include_bytes!("../../../res/elector_code.boc"))?.repr_hash()
+                    );
                 }
                 2 => assert_eq!(init.code.unwrap().repr_hash(), config_code.repr_hash()),
                 _ => unreachable!(),
@@ -1390,12 +1406,8 @@ mod tests {
             None,
         );
         let hash = *raw.repr_hash();
-        let body = crate::util::config::ConfigContract::create_proposal_payload(
-            1,
-            1_000_000,
-            raw,
-            false,
-        );
+        let body =
+            crate::util::config::ConfigContract::create_proposal_payload(1, 1_000_000, raw, false);
         let message = OwnedMessage {
             info: MsgInfo::Int(IntMsgInfo {
                 src: source.clone().into(),
@@ -1496,12 +1508,8 @@ mod tests {
 
         let raw = crate::util::config::ConfigContract::create_proposal_raw_content(40, None, None);
         let remove_hash = *raw.repr_hash();
-        let body = crate::util::config::ConfigContract::create_proposal_payload(
-            3,
-            1_000_000,
-            raw,
-            false,
-        );
+        let body =
+            crate::util::config::ConfigContract::create_proposal_payload(3, 1_000_000, raw, false);
         let remove_message = OwnedMessage {
             info: MsgInfo::Int(IntMsgInfo {
                 src: source.into(),
@@ -1579,10 +1587,8 @@ mod tests {
             global_id: -239,
             capabilities: version.capabilities,
         };
-        for (context, expected_members) in [
-            (SignatureContext::empty(), 0),
-            (signature_context, 1),
-        ] {
+        for (context, expected_members) in [(SignatureContext::empty(), 0), (signature_context, 1)]
+        {
             let (body, amount) = crate::cmd::elect::make_test_stake_message(
                 &address,
                 &wallet,
@@ -1617,7 +1623,10 @@ mod tests {
                 &mut data.as_slice()?,
             )?;
             let decoded = crate::util::elector::data::PartialElectorData::from_abi(decoded)?;
-            assert_eq!(decoded.current_election.unwrap().0.members.len(), expected_members);
+            assert_eq!(
+                decoded.current_election.unwrap().0.members.len(),
+                expected_members
+            );
         }
 
         let network = tycho_control::proto::ParsedBlockchainConfigResponse {
@@ -1626,10 +1635,9 @@ mod tests {
             gen_utime: now,
             config: config.clone(),
         };
-        for (capabilities, expected_members) in [
-            (GlobalCapabilities::new(0), 0),
-            (version.capabilities, 1),
-        ] {
+        for (capabilities, expected_members) in
+            [(GlobalCapabilities::new(0), 0), (version.capabilities, 1)]
+        {
             let request = tycho_control::proto::ElectionsPayloadRequest {
                 election_id,
                 address: wallet.address,
@@ -1685,7 +1693,10 @@ mod tests {
                 &mut data.as_slice()?,
             )?;
             let decoded = crate::util::elector::data::PartialElectorData::from_abi(decoded)?;
-            assert_eq!(decoded.current_election.unwrap().0.members.len(), expected_members);
+            assert_eq!(
+                decoded.current_election.unwrap().0.members.len(),
+                expected_members
+            );
         }
         Ok(())
     }
@@ -1776,7 +1787,9 @@ mod tests {
         use std::time::Duration;
 
         use tycho_executor::{Executor, ExecutorInspector, ExecutorParams, ParsedConfig};
-        use tycho_slasher::{BlocksBatch, EncodeBlocksBatchMessage, SlasherContract, StdSlasherContract};
+        use tycho_slasher::{
+            BlocksBatch, EncodeBlocksBatchMessage, SlasherContract, StdSlasherContract,
+        };
         use tycho_slasher_traits::ReceivedSignature;
 
         let now = tycho_util::time::now_sec();
@@ -1799,7 +1812,9 @@ mod tests {
             address: slasher_hash,
             blocks_batch_size: NonZeroU8::new(1).unwrap(),
         };
-        genesis.params.set_raw(666, CellBuilder::build_from(slasher_params)?)?;
+        genesis
+            .params
+            .set_raw(666, CellBuilder::build_from(slasher_params)?)?;
         let mut fundamental = genesis.params.get_fundamental_addresses()?;
         fundamental.set(slasher_hash, ())?;
         genesis.params.set::<ConfigParam31>(&fundamental)?;
@@ -1822,8 +1837,13 @@ mod tests {
             balance: Tokens::new(500_000_000_000).into(),
             state: AccountState::Active(StateInit {
                 split_depth: None,
-                special: Some(SpecialFlags { tick: true, tock: false }),
-                code: Some(Boc::decode(include_bytes!("../../../res/slasher_code.boc"))?),
+                special: Some(SpecialFlags {
+                    tick: true,
+                    tock: false,
+                }),
+                code: Some(Boc::decode(include_bytes!(
+                    "../../../res/slasher_code.boc"
+                ))?),
                 data: Some(data.build()?),
                 libraries: Dict::new(),
             }),
@@ -1851,7 +1871,9 @@ mod tests {
             .begin_tick_tock(&address, TickTock::Tick, &state)?
             .commit()?;
         let mut batch = BlocksBatch::new(1, NonZeroU32::new(1).unwrap(), &[0]);
-        assert!(batch.commit_signatures(1, &[ReceivedSignature(ReceivedSignature::VALID_SIGNATURE_BIT)]));
+        assert!(batch.commit_signatures(1, &[ReceivedSignature(
+            ReceivedSignature::VALID_SIGNATURE_BIT
+        )]));
         let context = SignatureContext {
             global_id: -239,
             capabilities: version.capabilities,
@@ -1911,7 +1933,10 @@ mod tests {
         config.params.set_collation_config(&invalid_divisor)?;
         std::fs::write(&input, serde_json::to_vec(&config)?)?;
         let error = generate_zerostate(&input, &output, 1, false).unwrap_err();
-        assert!(format!("{error:#}").contains("wu_used_to_import_next_anchor"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("wu_used_to_import_next_anchor"),
+            "{error:#}"
+        );
         assert!(!output.exists());
 
         let mut valid = ZerostateConfig::default();
@@ -1921,7 +1946,10 @@ mod tests {
         valid.params.set_raw(666, Cell::default())?;
         std::fs::write(&input, serde_json::to_vec(&valid)?)?;
         let error = generate_zerostate(&input, &output, 1, false).unwrap_err();
-        assert!(format!("{error:#}").contains("config param 666"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("config param 666"),
+            "{error:#}"
+        );
         assert!(!output.exists());
         Ok(())
     }
@@ -1930,24 +1958,33 @@ mod tests {
     fn genesis_rejects_elector_gas_envelope_overrun() {
         let mut config = ZerostateConfig::default();
         let critical = config.params.get::<ConfigParam10>().unwrap().unwrap();
-        for param in [2, 3, 5, 7, 8, 11, 18, 19, 20, 21, 22, 23, 24, 25,
-            28, 29, 31, 33, 35, 37, 38, 43, 50, 666] {
-            assert!(critical.get(param).unwrap().is_some(), "missing critical param {param}");
+        for param in [
+            2, 3, 5, 7, 8, 11, 18, 19, 20, 21, 22, 23, 24, 25, 28, 29, 31, 33, 35, 37, 38, 43, 50,
+            666,
+        ] {
+            assert!(
+                critical.get(param).unwrap().is_some(),
+                "missing critical param {param}"
+            );
         }
-        assert!(config
-            .params
-            .get::<ConfigParam9>()
-            .unwrap()
-            .unwrap()
-            .get(11)
-            .unwrap()
-            .is_some());
-        assert!(config
-            .params
-            .get_global_version()
-            .unwrap()
-            .capabilities
-            .contains(GlobalCapability::CapSignatureWithId));
+        assert!(
+            config
+                .params
+                .get::<ConfigParam9>()
+                .unwrap()
+                .unwrap()
+                .get(11)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            config
+                .params
+                .get_global_version()
+                .unwrap()
+                .capabilities
+                .contains(GlobalCapability::CapSignatureWithId)
+        );
         assert_eq!(
             config
                 .params
@@ -2000,7 +2037,10 @@ mod tests {
         assert_eq!(capacity.genesis_supply, min_stake * 1095);
         state.total_balance = CurrencyCollection::new(min_stake * 1096);
         let error = check_elector_participant_capacity(&state, &params).unwrap_err();
-        assert!(error.to_string().contains("1096 election participants"), "{error:#}");
+        assert!(
+            error.to_string().contains("1096 election participants"),
+            "{error:#}"
+        );
         Ok(())
     }
 
@@ -2009,8 +2049,8 @@ mod tests {
         assert!(check_genesis_supply(1u128 << 100).is_ok());
         let mut state = make_shard_state(-239, ShardIdent::MASTERCHAIN, 1);
         state.total_balance = CurrencyCollection::new((1u128 << 100) + 1);
-        let error = check_elector_participant_capacity(&state, &make_default_params()?)
-            .unwrap_err();
+        let error =
+            check_elector_participant_capacity(&state, &make_default_params()?).unwrap_err();
         assert!(error.to_string().contains("2^100 nanotoken"), "{error:#}");
         Ok(())
     }
@@ -2019,15 +2059,16 @@ mod tests {
         let AccountState::Active(state) = account.state else {
             panic!("generated system account is not active");
         };
-        *state.code.expect("generated system account has no code").repr_hash()
+        *state
+            .code
+            .expect("generated system account has no code")
+            .repr_hash()
     }
 
     #[test]
     fn embedded_system_contract_code_matches_current_sources() {
-        let hashes: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../res/contract-code-hashes.json"
-        ))
-        .unwrap();
+        let hashes: serde_json::Value =
+            serde_json::from_str(include_str!("../../../res/contract-code-hashes.json")).unwrap();
         let public_key = ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
         let address = HashBytes([0x55; 32]);
 
@@ -2049,7 +2090,6 @@ mod tests {
             hashes["Slasher"]["code_root"].as_str().unwrap(),
         );
     }
-
 
     #[test]
     fn public_key_fields_reject_weak_keys() {
@@ -2096,7 +2136,11 @@ mod tests {
         let mut config = ZerostateConfig::default();
         config.config_public_key = Some(ed25519::PublicKey::from_bytes([0; 32]).unwrap());
         let error = config.add_required_accounts().unwrap_err();
-        assert!(error.to_string().contains("invalid or weak config master key"));
+        assert!(
+            error
+                .to_string()
+                .contains("invalid or weak config master key")
+        );
     }
 
     #[test]
@@ -2177,8 +2221,14 @@ mod tests {
     fn code_overrides_require_an_explicit_unaudited_choice() -> Result<()> {
         let changed = Cell::empty_cell();
         for (name, embedded) in [
-            ("config_code", include_bytes!("../../../res/config_code.boc").as_slice()),
-            ("elector_code", include_bytes!("../../../res/elector_code.boc").as_slice()),
+            (
+                "config_code",
+                include_bytes!("../../../res/config_code.boc").as_slice(),
+            ),
+            (
+                "elector_code",
+                include_bytes!("../../../res/elector_code.boc").as_slice(),
+            ),
         ] {
             let original = Boc::decode(embedded)?;
             check_code_override(name, Some(&original), embedded, false)?;
@@ -2208,7 +2258,10 @@ mod tests {
         let mut config = ZerostateConfig::default();
         config.config_public_key = Some(public_key);
         config.minter_public_key = Some(public_key);
-        config.params.set_minter_address(&HashBytes([0; 32])).unwrap();
+        config
+            .params
+            .set_minter_address(&HashBytes([0; 32]))
+            .unwrap();
         config.validators = vec![public_key];
         config.prepare_config_params(NOW).unwrap();
         config.add_required_accounts().unwrap();
@@ -2269,13 +2322,10 @@ mod tests {
         let mut libraries = Dict::new();
         for (root, public) in entries {
             libraries
-                .set(
-                    *root.repr_hash(),
-                    SimpleLib {
-                        public: *public,
-                        root: root.clone(),
-                    },
-                )
+                .set(*root.repr_hash(), SimpleLib {
+                    public: *public,
+                    root: root.clone(),
+                })
                 .unwrap();
         }
         libraries
@@ -2304,28 +2354,35 @@ mod tests {
         let mut config = ZerostateConfig::default();
         config.config_public_key = Some(key);
         config.validators = vec![key];
-        config.params.set_minter_address(&HashBytes([0; 32])).unwrap();
+        config
+            .params
+            .set_minter_address(&HashBytes([0; 32]))
+            .unwrap();
         config.prepare_config_params(D03_NOW).unwrap();
 
         // A custom minter with no libraries isolates the registry fixture. This
         // is a constructor fixture, not an operational minter replacement.
         let minter = config.params.get::<ConfigParam2>().unwrap().unwrap();
-        assert!(config
-            .accounts
-            .insert(
-                minter,
-                d03_account(minter, Dict::new(), Cell::empty_cell()).into(),
-            )
-            .is_none());
-        config.add_required_accounts().unwrap();
-        for (address, libraries) in holders {
-            assert!(config
+        assert!(
+            config
                 .accounts
                 .insert(
-                    *address,
-                    d03_account(*address, libraries.clone(), Cell::empty_cell()).into(),
+                    minter,
+                    d03_account(minter, Dict::new(), Cell::empty_cell()).into(),
                 )
-                .is_none());
+                .is_none()
+        );
+        config.add_required_accounts().unwrap();
+        for (address, libraries) in holders {
+            assert!(
+                config
+                    .accounts
+                    .insert(
+                        *address,
+                        d03_account(*address, libraries.clone(), Cell::empty_cell()).into(),
+                    )
+                    .is_none()
+            );
         }
         config
     }
@@ -2341,13 +2398,7 @@ mod tests {
         let root = CellBuilder::build_from(0x1234u32).unwrap();
         let mut libraries = Dict::new();
         libraries
-            .set(
-                HashBytes([0x99; 32]),
-                SimpleLib {
-                    public: true,
-                    root,
-                },
-            )
+            .set(HashBytes([0x99; 32]), SimpleLib { public: true, root })
             .unwrap();
         let holder = HashBytes([0xab; 32]);
         let error = d03_config(&[(holder, libraries)])
@@ -2426,11 +2477,13 @@ mod tests {
         d03_assert_global(&state, &[(public_root, vec![a, b])]);
         d03_assert_local(&state, &a, &a_libs);
         d03_assert_local(&state, &b, &b_libs);
-        assert!(state
-            .libraries
-            .get(private_root.repr_hash())
-            .unwrap()
-            .is_none());
+        assert!(
+            state
+                .libraries
+                .get(private_root.repr_hash())
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -2472,7 +2525,10 @@ mod tests {
         let mut config = ZerostateConfig::default();
         config.config_public_key = Some(key);
         config.minter_public_key = Some(key);
-        config.params.set_minter_address(&HashBytes([0; 32])).unwrap();
+        config
+            .params
+            .set_minter_address(&HashBytes([0; 32]))
+            .unwrap();
         config.validators = vec![key];
         config.prepare_config_params(D03_NOW).unwrap();
         config.add_required_accounts().unwrap();
@@ -2540,20 +2596,24 @@ mod tests {
         for public in [false, true] {
             let libraries = d03_dict(&[(root.clone(), public)]);
             let mut config = d03_config(&[]);
-            assert!(config
-                .accounts
-                .insert(
-                    owner,
-                    d03_account(owner, libraries.clone(), reference.clone()).into(),
-                )
-                .is_none());
-            assert!(config
-                .accounts
-                .insert(
-                    caller,
-                    d03_account(caller, Dict::new(), reference.clone()).into(),
-                )
-                .is_none());
+            assert!(
+                config
+                    .accounts
+                    .insert(
+                        owner,
+                        d03_account(owner, libraries.clone(), reference.clone()).into(),
+                    )
+                    .is_none()
+            );
+            assert!(
+                config
+                    .accounts
+                    .insert(
+                        caller,
+                        d03_account(caller, Dict::new(), reference.clone()).into(),
+                    )
+                    .is_none()
+            );
             let state = d03_roundtrip(config);
             let stored_owner = d03_load_account(&state, &owner);
             let stored_caller = d03_load_account(&state, &caller);
@@ -2583,10 +2643,11 @@ mod tests {
 
 #[cfg(test)]
 mod launch_flow_test {
-    use super::*;
     use sha2::{Digest, Sha256};
     use tycho_executor::{Executor, ExecutorOutput, ExecutorParams, LoadMessage, ParsedConfig};
     use tycho_types::abi::{AbiValue, AbiVersion, FromAbi, WithAbiType};
+
+    use super::*;
 
     struct GasParticipant {
         stake: Tokens,
@@ -2622,7 +2683,8 @@ mod launch_flow_test {
                 signature_with_id: capabilities
                     .contains(GlobalCapability::CapSignatureWithId)
                     .then_some(-239),
-                enable_signature_domains: capabilities.contains(GlobalCapability::CapSignatureDomain),
+                enable_signature_domains: capabilities
+                    .contains(GlobalCapability::CapSignatureDomain),
                 ..Default::default()
             },
             ..Default::default()
@@ -2677,7 +2739,9 @@ mod launch_flow_test {
         }
     }
 
-    fn elector_data(state: &ShardAccount) -> Result<crate::util::elector::data::PartialElectorData> {
+    fn elector_data(
+        state: &ShardAccount,
+    ) -> Result<crate::util::elector::data::PartialElectorData> {
         let account = state.load_account()?.context("elector account is empty")?;
         let AccountState::Active(init) = account.state else {
             anyhow::bail!("elector is not active");
@@ -2697,9 +2761,8 @@ mod launch_flow_test {
         const PARTICIPANTS: usize = 1_095;
         let mut genesis = ZerostateConfig::default();
         genesis.global_id = -239;
-        genesis.config_public_key = Some(
-            ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([0x42; 32])).public_key,
-        );
+        genesis.config_public_key =
+            Some(ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([0x42; 32])).public_key);
         genesis.validators = (1..=13)
             .map(|n| ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([n; 32])))
             .collect();
@@ -2746,7 +2809,9 @@ mod launch_flow_test {
         Tokens::ZERO.store_into(&mut data, Cell::empty_context())?;
         data.store_u32(0)?;
         data.store_u256(&HashBytes::ZERO)?;
-        let mut account = elector_state.load_account()?.context("missing elector account")?;
+        let mut account = elector_state
+            .load_account()?
+            .context("missing elector account")?;
         account.balance.tokens = Tokens::new(100_000_000_000_000_000);
         let AccountState::Active(init) = &mut account.state else {
             anyhow::bail!("elector account is inactive");
@@ -2755,7 +2820,13 @@ mod launch_flow_test {
         account.storage_stat.used = compute_storage_used(&account)?;
         elector_state.account = Lazy::new(&OptionalAccount(Some(account)))?;
 
-        let output = tick(&elector_addr, &elector_state, &config, ELECT_AT, TickTock::Tick)?;
+        let output = tick(
+            &elector_addr,
+            &elector_state,
+            &config,
+            ELECT_AT,
+            TickTock::Tick,
+        )?;
         let transaction = output.transaction.load()?;
         let info = transaction.info.load()?;
         let TxInfo::TickTock(info) = info else {
@@ -2765,7 +2836,9 @@ mod launch_flow_test {
             anyhow::bail!("election compute phase was skipped");
         };
         let gas_used = phase.gas_used.into_inner();
-        println!("REAL_ELECTOR_GAS validators=400 participants={PARTICIPANTS} gas={gas_used} limit={gas_limit}");
+        println!(
+            "REAL_ELECTOR_GAS validators=400 participants={PARTICIPANTS} gas={gas_used} limit={gas_limit}"
+        );
         assert_eq!(phase.exit_code, 0);
         assert_eq!(output.transaction_meta.out_msgs.len(), 1);
         assert!(gas_used <= gas_limit / 2);
@@ -2790,7 +2863,11 @@ mod launch_flow_test {
         let state = genesis.build_masterchain_state(NOW)?;
         let root = CellBuilder::build_from(&state)?;
         let state = BocRepr::decode::<ShardStateUnsplit, _>(Boc::encode(&root))?;
-        let config_hash = state.load_custom()?.context("missing config")?.config.address;
+        let config_hash = state
+            .load_custom()?
+            .context("missing config")?
+            .config
+            .address;
         let config_addr = StdAddr::new(-1, config_hash);
         let elector_hash = state
             .load_custom()?
@@ -2799,13 +2876,24 @@ mod launch_flow_test {
             .get_elector_address()?;
         let elector_addr = StdAddr::new(-1, elector_hash);
         let accounts = state.load_accounts()?;
-        let (_, mut config_state) = accounts.get(&config_hash)?.context("missing config account")?;
-        let (_, mut elector_state) = accounts.get(&elector_hash)?.context("missing elector account")?;
+        let (_, mut config_state) = accounts
+            .get(&config_hash)?
+            .context("missing config account")?;
+        let (_, mut elector_state) = accounts
+            .get(&elector_hash)?
+            .context("missing elector account")?;
         let initial = config_from_account(&config_state)?;
         validate_config_candidate(&initial, None, NOW)?;
         let global = initial.get_global_version()?;
-        assert!(global.capabilities.contains(GlobalCapability::CapSignatureWithId));
-        let context = SignatureContext { global_id: -239, capabilities: global.capabilities };
+        assert!(
+            global
+                .capabilities
+                .contains(GlobalCapability::CapSignatureWithId)
+        );
+        let context = SignatureContext {
+            global_id: -239,
+            capabilities: global.capabilities,
+        };
         assert_eq!(initial.get_validator_count_params()?.max_validators, 400);
 
         let (master_message, _) = crate::cmd::tools::bc::create_message(
@@ -2839,18 +2927,20 @@ mod launch_flow_test {
             None,
         );
         let proposal_hash = *raw.repr_hash();
-        let body = crate::util::config::ConfigContract::create_proposal_payload(
-            1, 1_000_000, raw, false,
-        );
+        let body =
+            crate::util::config::ConfigContract::create_proposal_payload(1, 1_000_000, raw, false);
         config_state = internal(
             &config_addr,
             &config_state,
             message(&wallet, &config_addr, body, 10_000_000_000),
             &changed,
             NOW,
-        )?.new_state;
+        )?
+        .new_state;
         for (index, validator) in validators[..4].iter().enumerate() {
-            let account = config_state.load_account()?.context("missing config account")?;
+            let account = config_state
+                .load_account()?
+                .context("missing config account")?;
             let proposal = crate::util::config::ConfigContract(&account)
                 .get_proposal(&proposal_hash)?
                 .context("proposal disappeared before quorum")?;
@@ -2869,19 +2959,31 @@ mod launch_flow_test {
                 message(&wallet, &config_addr, vote, 1_000_000_000),
                 &changed,
                 NOW + 1,
-            )?.new_state;
+            )?
+            .new_state;
         }
-        let account = config_state.load_account()?.context("missing config account")?;
+        let account = config_state
+            .load_account()?
+            .context("missing config account")?;
         let proposal = crate::util::config::ConfigContract(&account)
             .get_proposal(&proposal_hash)?
             .context("proposal disappeared after first round")?;
         assert_eq!(proposal.wins, 1);
 
-        elector_state = tick(&elector_addr, &elector_state, &changed, NOW, TickTock::Tick)?.new_state;
-        let first = elector_data(&elector_state)?.current_election.context("no election")?.0;
+        elector_state =
+            tick(&elector_addr, &elector_state, &changed, NOW, TickTock::Tick)?.new_state;
+        let first = elector_data(&elector_state)?
+            .current_election
+            .context("no election")?
+            .0;
         for validator in &validators {
             let (body, amount) = crate::cmd::elect::make_test_stake_message(
-                &elector_addr, &wallet, validator, first.elect_at, STAKE, context,
+                &elector_addr,
+                &wallet,
+                validator,
+                first.elect_at,
+                STAKE,
+                context,
             );
             elector_state = internal(
                 &elector_addr,
@@ -2889,28 +2991,64 @@ mod launch_flow_test {
                 message(&wallet, &elector_addr, body, amount),
                 &changed,
                 NOW + 1,
-            )?.new_state;
+            )?
+            .new_state;
         }
-        assert_eq!(elector_data(&elector_state)?.current_election.unwrap().0.members.len(), 13);
+        assert_eq!(
+            elector_data(&elector_state)?
+                .current_election
+                .unwrap()
+                .0
+                .members
+                .len(),
+            13
+        );
         let finish = tick(
-            &elector_addr, &elector_state, &changed, first.elect_close, TickTock::Tick,
+            &elector_addr,
+            &elector_state,
+            &changed,
+            first.elect_close,
+            TickTock::Tick,
         )?;
-        let next_message = finish.transaction_meta.out_msgs.first().context("no new vset message")?.clone();
+        let next_message = finish
+            .transaction_meta
+            .out_msgs
+            .first()
+            .context("no new vset message")?
+            .clone();
         elector_state = finish.new_state;
         config_state = internal(
-            &config_addr, &config_state, next_message, &changed, first.elect_close,
-        )?.new_state;
+            &config_addr,
+            &config_state,
+            next_message,
+            &changed,
+            first.elect_close,
+        )?
+        .new_state;
         let with_next = config_from_account(&config_state)?;
         validate_config_candidate(&with_next, Some(&changed), first.elect_close)?;
-        let next = with_next.params.get::<ConfigParam36>()?.context("no next vset")?;
+        let next = with_next
+            .params
+            .get::<ConfigParam36>()?
+            .context("no next vset")?;
         assert_eq!(next.list.len(), 13);
         elector_state = tick(
-            &elector_addr, &elector_state, &with_next, first.elect_close + 1, TickTock::Tick,
-        )?.new_state;
+            &elector_addr,
+            &elector_state,
+            &with_next,
+            first.elect_close + 1,
+            TickTock::Tick,
+        )?
+        .new_state;
         assert!(elector_data(&elector_state)?.current_election.is_none());
         config_state = tick(
-            &config_addr, &config_state, &with_next, next.utime_since, TickTock::Tock,
-        )?.new_state;
+            &config_addr,
+            &config_state,
+            &with_next,
+            next.utime_since,
+            TickTock::Tock,
+        )?
+        .new_state;
         let rotated = config_from_account(&config_state)?;
         validate_config_candidate(&rotated, Some(&with_next), next.utime_since)?;
         let rotated_vset = rotated.params.get::<ConfigParam34>()?.unwrap();
@@ -2921,11 +3059,14 @@ mod launch_flow_test {
                 .iter()
                 .find(|key| key.public_key.to_bytes() == description.public_key.0)
                 .context("elected validator key not found")?;
-            let account = config_state.load_account()?.context("missing config account")?;
-            let Some(proposal) = crate::util::config::ConfigContract(&account)
-                .get_proposal(&proposal_hash)? else {
-                    break;
-                };
+            let account = config_state
+                .load_account()?
+                .context("missing config account")?;
+            let Some(proposal) =
+                crate::util::config::ConfigContract(&account).get_proposal(&proposal_hash)?
+            else {
+                break;
+            };
             let vset_id = *rotated.params.get_raw_cell(34)?.unwrap().repr_hash();
             let vote = crate::util::config::ConfigContract::create_vote_payload(
                 index as u64 + 20,
@@ -2942,34 +3083,52 @@ mod launch_flow_test {
                 message(&wallet, &config_addr, vote, 1_000_000_000),
                 &rotated,
                 next.utime_since + 1,
-            )?.new_state;
+            )?
+            .new_state;
         }
         let accepted = config_from_account(&config_state)?;
         validate_config_candidate(&accepted, Some(&rotated), next.utime_since + 1)?;
-        let account = config_state.load_account()?.context("missing config account")?;
+        let account = config_state
+            .load_account()?
+            .context("missing config account")?;
         let pending = crate::util::config::ConfigContract(&account).get_proposal(&proposal_hash)?;
         anyhow::ensure!(
             accepted.params.get_raw_cell(40)? == Some(CellBuilder::build_from(43u32)?),
             "proposal not accepted after second vset: {pending:?}"
         );
-        assert!(crate::util::config::ConfigContract(&account).get_proposal(&proposal_hash)?.is_none());
+        assert!(
+            crate::util::config::ConfigContract(&account)
+                .get_proposal(&proposal_hash)?
+                .is_none()
+        );
 
         let first_past = elector_data(&elector_state)?
             .past_elections
             .get(&first.elect_at)
             .context("first frozen round is missing")?
             .unfreeze_at;
-        let second_start = next.utime_until - accepted.get_election_timings()?.elections_start_before;
+        let second_start =
+            next.utime_until - accepted.get_election_timings()?.elections_start_before;
         elector_state = tick(
-            &elector_addr, &elector_state, &accepted, second_start, TickTock::Tick,
-        )?.new_state;
+            &elector_addr,
+            &elector_state,
+            &accepted,
+            second_start,
+            TickTock::Tick,
+        )?
+        .new_state;
         let second = elector_data(&elector_state)?
             .current_election
             .context("second election did not start")?
             .0;
         for validator in &validators {
             let (body, amount) = crate::cmd::elect::make_test_stake_message(
-                &elector_addr, &wallet, validator, second.elect_at, STAKE, context,
+                &elector_addr,
+                &wallet,
+                validator,
+                second.elect_at,
+                STAKE,
+                context,
             );
             elector_state = internal(
                 &elector_addr,
@@ -2977,22 +3136,45 @@ mod launch_flow_test {
                 message(&wallet, &elector_addr, body, amount),
                 &accepted,
                 second_start + 1,
-            )?.new_state;
+            )?
+            .new_state;
         }
         let finish = tick(
-            &elector_addr, &elector_state, &accepted, second.elect_close, TickTock::Tick,
+            &elector_addr,
+            &elector_state,
+            &accepted,
+            second.elect_close,
+            TickTock::Tick,
         )?;
-        let next_message = finish.transaction_meta.out_msgs.first().context("no second vset message")?.clone();
+        let next_message = finish
+            .transaction_meta
+            .out_msgs
+            .first()
+            .context("no second vset message")?
+            .clone();
         elector_state = finish.new_state;
         config_state = internal(
-            &config_addr, &config_state, next_message, &accepted, second.elect_close,
-        )?.new_state;
+            &config_addr,
+            &config_state,
+            next_message,
+            &accepted,
+            second.elect_close,
+        )?
+        .new_state;
         let with_second_next = config_from_account(&config_state)?;
         validate_config_candidate(&with_second_next, Some(&accepted), second.elect_close)?;
-        let second_next = with_second_next.params.get::<ConfigParam36>()?.context("no second next vset")?;
+        let second_next = with_second_next
+            .params
+            .get::<ConfigParam36>()?
+            .context("no second next vset")?;
         elector_state = tick(
-            &elector_addr, &elector_state, &with_second_next, second.elect_close + 1, TickTock::Tick,
-        )?.new_state;
+            &elector_addr,
+            &elector_state,
+            &with_second_next,
+            second.elect_close + 1,
+            TickTock::Tick,
+        )?
+        .new_state;
         assert!(elector_data(&elector_state)?.current_election.is_none());
         config_state = tick(
             &config_addr,
@@ -3000,9 +3182,14 @@ mod launch_flow_test {
             &with_second_next,
             second_next.utime_since,
             TickTock::Tock,
-        )?.new_state;
+        )?
+        .new_state;
         let second_rotated = config_from_account(&config_state)?;
-        validate_config_candidate(&second_rotated, Some(&with_second_next), second_next.utime_since)?;
+        validate_config_candidate(
+            &second_rotated,
+            Some(&with_second_next),
+            second_next.utime_since,
+        )?;
         assert!(second_rotated.params.get::<ConfigParam36>()?.is_none());
         elector_state = tick(
             &elector_addr,
@@ -3010,7 +3197,8 @@ mod launch_flow_test {
             &second_rotated,
             second_next.utime_since + 1,
             TickTock::Tick,
-        )?.new_state;
+        )?
+        .new_state;
         let unfreeze_at = elector_data(&elector_state)?
             .past_elections
             .get(&first.elect_at)
@@ -3024,7 +3212,8 @@ mod launch_flow_test {
                 &second_rotated,
                 unfreeze_at + 1,
                 TickTock::Tick,
-            )?.new_state;
+            )?
+            .new_state;
         }
         let unfrozen = elector_data(&elector_state)?;
         anyhow::ensure!(
@@ -3046,7 +3235,11 @@ mod launch_flow_test {
         )?;
         elector_state = recovered.new_state;
         assert!(!recovered.transaction_meta.out_msgs.is_empty());
-        assert!(!elector_data(&elector_state)?.credits.contains_key(&wallet.address));
+        assert!(
+            !elector_data(&elector_state)?
+                .credits
+                .contains_key(&wallet.address)
+        );
         Ok(())
     }
 }

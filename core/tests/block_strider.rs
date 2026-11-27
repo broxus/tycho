@@ -355,10 +355,9 @@ async fn live_get_block_exact_id_positive_control_persists_only_requested_fixtur
     );
     assert!(!requested_after.has_block_data);
     assert_eq!(substituted_after, substituted_before);
-    assert_eq!(
-        harness.requested_ids.lock().unwrap().as_slice(),
-        &[fixtures.requested.block_id]
-    );
+    assert_eq!(harness.requested_ids.lock().unwrap().as_slice(), &[
+        fixtures.requested.block_id
+    ]);
 
     Ok(())
 }

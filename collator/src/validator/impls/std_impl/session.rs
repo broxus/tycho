@@ -446,7 +446,10 @@ impl ValidatorSession {
                     let validator_info = validators.get(peer_id).expect("peer info out of sync");
                     let validator_idx = validator_info.validator_idx;
 
-                    if !validator_info.public_key.verify_raw_strict(&data, &signature) {
+                    if !validator_info
+                        .public_key
+                        .verify_raw_strict(&data, &signature)
+                    {
                         tracing::warn!(
                             target: tracing_targets::VALIDATOR,
                             %my_peer_id,

@@ -118,8 +118,9 @@ impl Cmd {
             let stake = self.stake.unwrap();
 
             let path = args.elections_config_path(None);
-            let (updated, simple) = prepare_elections_config(&path, stake, self.allow_legacy_wallet)
-                .context("failed to prepare elections config")?;
+            let (updated, simple) =
+                prepare_elections_config(&path, stake, self.allow_legacy_wallet)
+                    .context("failed to prepare elections config")?;
             let public = simple.public_key();
 
             elections_config = Some(ElectionsConfigInfo {
@@ -267,8 +268,9 @@ impl CmdInitValidator {
         let path = args.elections_config_path(None);
         args.create_home_dir()?;
 
-        let (updated, simple) = prepare_elections_config(&path, self.stake, self.allow_legacy_wallet)
-            .context("failed to prepare elections config")?;
+        let (updated, simple) =
+            prepare_elections_config(&path, self.stake, self.allow_legacy_wallet)
+                .context("failed to prepare elections config")?;
         let public = simple.public_key();
 
         print_json(serde_json::json!({

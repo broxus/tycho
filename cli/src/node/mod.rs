@@ -426,15 +426,19 @@ fn validate_boot_config(
 
 #[cfg(test)]
 mod boot_config_tests {
-    use super::*;
     use tycho_types::prelude::HashBytes;
+
+    use super::*;
 
     #[test]
     fn invalid_zerostate_stops_boot_but_later_state_does_not() {
         let mut config = BlockchainConfig::new_empty(HashBytes::ZERO);
         config.address = HashBytes([1; 32]);
         let error = validate_boot_config(&config, 1_700_000_000, true).unwrap_err();
-        assert!(error.to_string().contains("config address mismatch"), "{error:#}");
+        assert!(
+            error.to_string().contains("config address mismatch"),
+            "{error:#}"
+        );
         assert!(validate_boot_config(&config, 1_700_000_000, false).is_ok());
     }
 }

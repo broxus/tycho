@@ -461,7 +461,10 @@ async fn live_block_download_rejects_truncated_zstd_frame_at_exact_advertised_si
     let (rejected, max_allocation, score) = run_adversarial_request(service).await?;
     assert!(rejected, "truncated zstd frame was accepted");
     assert!(max_allocation < MAX_EXPECTED_SINGLE_ALLOCATION);
-    assert!(score > 0, "truncated zstd frame must not add a peer punishment");
+    assert!(
+        score > 0,
+        "truncated zstd frame must not add a peer punishment"
+    );
     Ok(())
 }
 
@@ -480,6 +483,9 @@ async fn live_block_download_rejects_trailing_bytes_in_the_same_chunk() -> Resul
     let (rejected, max_allocation, score) = run_adversarial_request(service).await?;
     assert!(rejected, "zstd frame with a same-chunk suffix was accepted");
     assert!(max_allocation < MAX_EXPECTED_SINGLE_ALLOCATION);
-    assert!(score > 0, "trailing zstd bytes must not add a peer punishment");
+    assert!(
+        score > 0,
+        "trailing zstd bytes must not add a peer punishment"
+    );
     Ok(())
 }

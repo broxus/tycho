@@ -124,7 +124,9 @@ fn config_admission_keeps_previous_on_invalid_updates() -> anyhow::Result<()> {
     let mut zero_execute_divisor = previous.clone();
     let mut collation = zero_execute_divisor.get_collation_config()?;
     collation.work_units_params.execute.execute_delimiter = 0;
-    zero_execute_divisor.params.set_collation_config(&collation)?;
+    zero_execute_divisor
+        .params
+        .set_collation_config(&collation)?;
     assert_eq!(
         admit_config(&previous, Some(zero_execute_divisor), now),
         (previous.clone(), false)
@@ -185,7 +187,9 @@ fn config_admission_keeps_previous_on_invalid_updates() -> anyhow::Result<()> {
     let mut oversized_reward = previous.clone();
     let mut reward = oversized_reward.get_block_creation_rewards()?;
     reward.masterchain_block_fee = Tokens::new((1u128 << 64) + 1);
-    oversized_reward.params.set_block_creation_rewards(&reward)?;
+    oversized_reward
+        .params
+        .set_block_creation_rewards(&reward)?;
     assert_eq!(
         admit_config(&previous, Some(oversized_reward), now),
         (previous.clone(), false)
@@ -193,13 +197,18 @@ fn config_admission_keeps_previous_on_invalid_updates() -> anyhow::Result<()> {
 
     for target in [VarUint248::from_words(1, 0), VarUint248::from_words(1, 1)] {
         let mut candidate = previous.clone();
-        candidate.params.set::<ConfigParam7>(&ExtraCurrencyCollection::try_from_iter([(7, target)])?)?;
+        candidate
+            .params
+            .set::<ConfigParam7>(&ExtraCurrencyCollection::try_from_iter([(7, target)])?)?;
         assert_eq!(
             admit_config(&previous, Some(candidate), now).1,
             target == VarUint248::from_words(1, 0)
         );
     }
-    for amount in [VarUint248::new(1u128 << 64), VarUint248::new((1u128 << 64) + 1)] {
+    for amount in [
+        VarUint248::new(1u128 << 64),
+        VarUint248::new((1u128 << 64) + 1),
+    ] {
         let mut candidate = previous.clone();
         candidate.params.set::<ConfigParam50>(&MintOnceConfig {
             mint_at: 10,
@@ -213,6 +222,26 @@ fn config_admission_keeps_previous_on_invalid_updates() -> anyhow::Result<()> {
             amount == VarUint248::new(1u128 << 64)
         );
     }
+    let mut overflow_trigger = previous.clone();
+    overflow_trigger
+        .params
+        .set::<ConfigParam7>(&ExtraCurrencyCollection::try_from_iter([(
+            7,
+            VarUint248::MAX,
+        )])?)?;
+    overflow_trigger
+        .params
+        .set::<ConfigParam50>(&MintOnceConfig {
+            mint_at: now + 1,
+            delta: CurrencyCollection {
+                tokens: Tokens::ZERO,
+                other: ExtraCurrencyCollection::try_from_iter([(7, VarUint248::ONE)])?,
+            },
+        })?;
+    assert_eq!(
+        admit_config(&previous, Some(overflow_trigger), now),
+        (previous.clone(), false)
+    );
 
     let mut oversized_gas = previous.clone();
     let mut gas = oversized_gas.get_gas_prices(true)?;
@@ -619,13 +648,10 @@ fn burned_shard_fees_are_not_recovered() -> anyhow::Result<()> {
         .set_fee_collector_address(&HashBytes([2; 32]))
         .context("set collector")?;
     config
-        .set_gas_prices(
-            true,
-            &GasLimitsPrices {
-                gas_price: 1 << 16,
-                ..Default::default()
-            },
-        )
+        .set_gas_prices(true, &GasLimitsPrices {
+            gas_price: 1 << 16,
+            ..Default::default()
+        })
         .context("set gas prices")?;
     config
         .set_block_creation_rewards(&BlockCreationRewards {
@@ -646,27 +672,21 @@ fn burned_shard_fees_are_not_recovered() -> anyhow::Result<()> {
         None,
     );
     builder
-        .store_shard_fees(
-            ShardIdent::new_full(0),
-            ShardFeeCreated {
-                fees: Tokens::new(4_000_000_000).into(),
-                create: CurrencyCollection::ZERO,
-            },
-        )
+        .store_shard_fees(ShardIdent::new_full(0), ShardFeeCreated {
+            fees: Tokens::new(4_000_000_000).into(),
+            create: CurrencyCollection::ZERO,
+        })
         .context("store shard fees")?;
     let limits = BlockParamLimits {
         underload: 0,
         soft_limit: 0,
         hard_limit: 0,
     };
-    let mut data = builder.build(
-        0,
-        BlockLimits {
-            bytes: limits,
-            gas: limits,
-            lt_delta: limits,
-        },
-    );
+    let mut data = builder.build(0, BlockLimits {
+        bytes: limits,
+        gas: limits,
+        lt_delta: limits,
+    });
 
     CollatorStdImpl::init_value_flow(
         &config,
@@ -1356,13 +1376,10 @@ async fn masterchain_variable_outputs_do_not_enter_collation() -> anyhow::Result
                 body: Cell::empty_cell().into(),
                 layout: None,
             })?;
-            let actions = CellBuilder::build_from((
-                Cell::default(),
-                OutAction::SendMsg {
-                    mode: SendMsgFlags::PAY_FEE_SEPARATELY,
-                    out_msg,
-                },
-            ))?;
+            let actions = CellBuilder::build_from((Cell::default(), OutAction::SendMsg {
+                mode: SendMsgFlags::PAY_FEE_SEPARATELY,
+                out_msg,
+            }))?;
             let template = Boc::decode(tvmasm!("ACCEPT PUSHREF x{} POP c5"))?;
             let mut builder = CellBuilder::from_raw_data(template.data(), template.bit_len())?;
             builder.store_reference(actions)?;

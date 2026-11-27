@@ -119,8 +119,9 @@ impl BriefValidatorDescr {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use tycho_types::models::ValidatorDescription;
+
+    use super::*;
 
     fn indexed(public_key: [u8; 32]) -> IndexedValidatorDescription {
         IndexedValidatorDescription {

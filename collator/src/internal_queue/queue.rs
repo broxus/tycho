@@ -537,12 +537,12 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use tokio::time::{Instant, sleep};
     use tycho_storage::StorageContext;
     use tycho_types::cell::CellBuilder;
     use tycho_types::models::{IntAddr, IntMsgInfo, StdAddr};
 
+    use super::*;
     use crate::internal_queue::types::message::EnqueuedMessage;
     use crate::internal_queue::types::stats::DiffStatistics;
     use crate::storage::models::ShardsInternalMessagesKey;
@@ -749,10 +749,9 @@ mod tests {
             QueueKey::default(),
         );
         sleep(Duration::from_millis(150)).await;
-        assert_eq!(
-            stored_message_keys(&queue, partition, master),
-            vec![low_key, high_key],
-        );
+        assert_eq!(stored_message_keys(&queue, partition, master), vec![
+            low_key, high_key
+        ],);
 
         // This write reproduces the next-masterchain-block boundary from the
         // Candidate027 fresh-network failure. A default GC frontier must not

@@ -1124,8 +1124,14 @@ mod test {
         let key = PackageEntryKey::block(&id);
         store_block_data(&storage.blocks, key, &data).await?;
         assert!(data.len() > storage.blocks.get(&key)?.unwrap().len() * 10);
-        assert_eq!(storage.get_block_data_decompressed(&handle, &key).await?, data);
-        assert_eq!(storage.blocking_get_block_data_decompressed(&handle, &key)?, data);
+        assert_eq!(
+            storage.get_block_data_decompressed(&handle, &key).await?,
+            data
+        );
+        assert_eq!(
+            storage.blocking_get_block_data_decompressed(&handle, &key)?,
+            data
+        );
         Ok(())
     }
 

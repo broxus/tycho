@@ -113,10 +113,16 @@ impl Cmd {
 
             let preserved_balance = &state.state_extra()?.global_balance;
             if let Ok(gap) = preserved_balance.checked_sub(&recomputed_balance) {
-                tracing::info!(?gap, "hardfork global balance above recomputed state balances");
+                tracing::info!(
+                    ?gap,
+                    "hardfork global balance above recomputed state balances"
+                );
             } else {
                 let gap = recomputed_balance.checked_sub(preserved_balance)?;
-                tracing::warn!(?gap, "hardfork recomputed state balances above global balance");
+                tracing::warn!(
+                    ?gap,
+                    "hardfork recomputed state balances above global balance"
+                );
             }
 
             let hashes = handler.save_mc_state(&state, &shard_states).await?;
@@ -359,13 +365,10 @@ mod tests {
             .iter()
             .map(|entry| {
                 let (shard, descr) = entry?;
-                Ok((
-                    shard,
-                    NewHashes {
-                        root_hash: descr.root_hash,
-                        file_hash: descr.file_hash,
-                    },
-                ))
+                Ok((shard, NewHashes {
+                    root_hash: descr.root_hash,
+                    file_hash: descr.file_hash,
+                }))
             })
             .collect::<Result<HashMap<_, _>>>()?;
         state.custom = Some(Lazy::new(&extra)?);

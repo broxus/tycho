@@ -315,7 +315,9 @@ impl ElectionsPayloadRequest {
             .map_err(|e| ServerError::new(format!("invalid global version: {e}")))?
             .capabilities;
         if self.global_id != network.global_id || self.capabilities != capabilities.into_inner() {
-            return Err(ServerError::new("election signing context differs from the network"));
+            return Err(ServerError::new(
+                "election signing context differs from the network",
+            ));
         }
         Ok(())
     }
@@ -327,7 +329,9 @@ impl ElectionsPayloadRequest {
     ) -> ServerResult<ElectionsPayloadResponse> {
         self.ensure_matches_network(network)?;
         if keypair.public_key.as_bytes() != self.public_key.as_array() {
-            return Err(ServerError::new("no validator key found for the specified public key"));
+            return Err(ServerError::new(
+                "no validator key found for the specified public key",
+            ));
         }
         let data = build_elections_data_to_sign(
             self.election_id,

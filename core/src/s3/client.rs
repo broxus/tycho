@@ -776,7 +776,11 @@ mod tests {
             .await
             .err()
             .unwrap();
-        assert!(error.to_string().contains("decompressed data exceeds limit"));
+        assert!(
+            error
+                .to_string()
+                .contains("decompressed data exceeds limit")
+        );
     }
 
     #[tokio::test]

@@ -1874,7 +1874,9 @@ impl CollatorStdImpl {
                 let has_externals = self.anchors_cache.has_pending_externals();
 
                 // calculate mc block max interval threshold after the previous mc block
-                let mc_block_max_interval_threshold = working_state.mc_data.gen_chain_time
+                let mc_block_max_interval_threshold = working_state
+                    .mc_data
+                    .gen_chain_time
                     .saturating_add(working_state.collation_config.mc_block_max_interval_ms as u64);
 
                 // check if should import anchor after fixed wu used by blocks collation
