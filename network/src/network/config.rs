@@ -65,6 +65,14 @@ pub struct NetworkConfig {
     /// Default: 128.
     pub max_concurrent_requests_per_peer: usize,
 
+    /// Time allowed to receive a complete inbound request. Default: 30 seconds.
+    #[serde(with = "serde_helpers::humantime")]
+    pub inbound_request_timeout: Duration,
+
+    /// Time allowed to receive a complete response from a peer. Default: 30 seconds.
+    #[serde(with = "serde_helpers::humantime")]
+    pub outbound_response_timeout: Duration,
+
     /// Default: 1 minute.
     #[serde(with = "serde_helpers::humantime")]
     pub shutdown_idle_timeout: Duration,
@@ -91,6 +99,8 @@ impl Default for NetworkConfig {
             max_concurrent_connections: None,
             active_peers_event_channel_capacity: 128,
             max_concurrent_requests_per_peer: 128,
+            inbound_request_timeout: Duration::from_secs(30),
+            outbound_response_timeout: Duration::from_secs(30),
             shutdown_idle_timeout: Duration::from_secs(60),
             enable_0rtt: false,
             connection_metrics: None,

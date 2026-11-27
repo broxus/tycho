@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use tokio_util::codec::{FramedRead, FramedWrite};
+use tokio_util::codec::FramedWrite;
 use tycho_util::metrics::{GaugeGuard, HistogramGuard};
 
 use crate::network::config::NetworkConfig;
@@ -43,12 +43,17 @@ impl Peer {
 
         let (send_stream, recv_stream) = self.connection.open_bi().await?;
         let mut send_stream = FramedWrite::new(send_stream, make_codec(&self.config));
-        let mut recv_stream = FramedRead::new(recv_stream, make_codec(&self.config));
+        let mut recv_stream = recv_stream;
 
         send_request(&mut send_stream, request).await?;
         send_stream.get_mut().finish()?;
 
-        recv_response(&mut recv_stream).await.map_err(Into::into)
+        let response = tokio::time::timeout(
+            self.config.outbound_response_timeout,
+            recv_response(&mut recv_stream, self.config.max_frame_size.0 as usize),
+        )
+        .await??;
+        Ok(response)
     }
 
     pub async fn send_message(&self, request: Request) -> Result<()> {
