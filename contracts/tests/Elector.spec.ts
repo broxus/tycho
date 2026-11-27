@@ -187,14 +187,15 @@ describe("Elector", () => {
     await sendStakes({ blockchain, elector, stake, validators,
       electionId, count: 3, crypto });
     blockchain.now = time(timings.electedFor - timings.electionsEndBefore + 1);
-    await finishElection({ blockchain, elector, electionId });
-
-    await elector.receiveMessage(simpleInternal({
-      src: CONFIG_ADDR, dest: ELECTOR_ADDR, bounced: true,
-      value: toNano(1),
-      body: beginCell().storeUint(0xffffffff, 32)
-        .storeUint(0x4e565354, 32).storeUint(electionId, 64).endCell(),
-    }));
+    const request = await elector.runTickTock("tick");
+    const configContract = await blockchain.getContract(CONFIG_ADDR);
+    const configTx = await configContract.receiveMessage(request.outMessages.get(0)!);
+    expect(configTx.description.type).toBe("generic");
+    if (configTx.description.type === "generic") expect(configTx.description.aborted).toBe(true);
+    const bounce = configTx.outMessages.get(0)!;
+    expect(bounce.info.type).toBe("internal");
+    if (bounce.info.type === "internal") expect(bounce.info.bounced).toBe(true);
+    await elector.receiveMessage(bounce);
     const state = await getters(blockchain, elector).getData();
     assert(state);
     expect(state.currentElection).toBeNull();
