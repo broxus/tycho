@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::num::NonZeroU16;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
@@ -26,7 +27,10 @@ use tycho_types::models::{
 };
 use tycho_util::{FastDashMap, FastHashMap, FastHashSet};
 
-use super::{BlockSeqno, CollationManager, DetectNextCollationStepContext};
+use super::{
+    ActionAfterCancel, BlockSeqno, CollationManager, DetectNextCollationStepContext,
+    HandledBlockFromBcCtx, ProcessMcStateUpdateMode, last_master_block_id,
+};
 use crate::collator::{
     CollatorStdImplFactory, ForceMasterCollation, ShardDescriptionExt as _, TestInternalMessage,
     TestMessageFactory,
@@ -53,13 +57,337 @@ use crate::types::processed_upto::{
     find_min_processed_to_by_shards,
 };
 use crate::types::{
-    BlockCandidate, BlockStuffForSync, CollatorConfig, ProcessedTo, ShardDescriptionShort,
+    BlockCandidate, BlockStuffForSync, CollatorConfig, McData, ProcessedTo, ShardDescriptionShort,
     ShardDescriptionShortExt as _, ShardHashesExt, ShardIdentExt, TopBlockId, TopBlockIdUpdated,
 };
 use crate::validator::{
     AddSession, ValidationComplete, ValidationSessionId, ValidationStatus, Validator,
     ValidatorStdImpl,
 };
+
+#[test]
+fn last_master_block_is_selected_in_all_batch_shapes() {
+    let id = |seqno| BlockId {
+        shard: ShardIdent::MASTERCHAIN,
+        seqno,
+        ..Default::default()
+    };
+    let k = id(10);
+    for batch in [vec![k], vec![k, id(11)], vec![id(9), k, id(11)]] {
+        let expected = *batch.last().unwrap();
+        assert_eq!(
+            last_master_block_id(batch.iter()),
+            Some(expected),
+            "batch={batch:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn locally_collated_key_block_keeps_tasks_in_received_batch() -> Result<()> {
+    check_key_block_received_batches(true).await
+}
+
+#[tokio::test]
+async fn received_key_block_sync_resumes_from_last_batch_state() -> Result<()> {
+    check_key_block_received_batches(false).await
+}
+
+async fn check_key_block_received_batches(locally_collated: bool) -> Result<()> {
+    let mut single_block_sessions = None;
+    let mut single_block_collators = None;
+    for batch_seqnos in [vec![2], vec![2, 3], vec![1, 2, 3]] {
+        let batched = run_key_block_case(&batch_seqnos, locally_collated, false).await?;
+        let sequential = run_key_block_case(&batch_seqnos, locally_collated, true).await?;
+        assert_eq!(
+            batched.sessions, sequential.sessions,
+            "batch={batch_seqnos:?}"
+        );
+        assert_eq!(
+            batched.collators, sequential.collators,
+            "batch={batch_seqnos:?}"
+        );
+        assert_eq!(
+            batched.delayed_mc_state_update_pending, sequential.delayed_mc_state_update_pending,
+            "batch={batch_seqnos:?}"
+        );
+        assert_eq!(
+            batched.last_processed_mc_block_id.map(|id| id.seqno),
+            Some(if locally_collated {
+                2
+            } else {
+                *batch_seqnos.last().unwrap()
+            })
+        );
+        assert_eq!(
+            sequential.last_processed_mc_block_id.map(|id| id.seqno),
+            Some(2)
+        );
+        if let Some(expected) = &single_block_sessions {
+            assert_eq!(&batched.sessions, expected, "batch={batch_seqnos:?}");
+            assert_eq!(&batched.collators, single_block_collators.as_ref().unwrap());
+        } else {
+            single_block_sessions = Some(batched.sessions);
+            single_block_collators = Some(batched.collators);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct KeyBlockCaseOutcome {
+    sessions: BTreeMap<ShardIdent, ValidationSessionId>,
+    collators: BTreeMap<ShardIdent, super::CollatorState>,
+    last_processed_mc_block_id: Option<BlockId>,
+    delayed_mc_state_update_pending: bool,
+}
+
+async fn run_key_block_case(
+    batch_seqnos: &[u32],
+    locally_collated: bool,
+    sequential: bool,
+) -> Result<KeyBlockCaseOutcome> {
+    let (mq_adapter, _queue_dir) = create_test_queue_adapter::<EnqueuedMessage>().await?;
+    let state_adapter = Arc::new(TestStateNodeAdapter::default());
+    let shard = ShardIdent::new_full(0);
+    let mut blocks = TestAdapter {
+        state_adapter: state_adapter.clone(),
+        mq_adapter: mq_adapter.clone(),
+        msgs_factory: TestMessageFactory::new(BTreeMap::new(), |info, cell| EnqueuedMessage {
+            info,
+            cell,
+        }),
+        blocks_cache: BlocksCache::new(&Default::default()),
+        account_lt: 0,
+        transfers_wallets: BTreeMap::new(),
+        processed_to_stuff: TestProcessedToStuff::new(shard),
+        last_sc_block_id: BlockId {
+            shard,
+            ..Default::default()
+        },
+        last_mc_block_id: BlockId {
+            shard: ShardIdent::MASTERCHAIN,
+            ..Default::default()
+        },
+        last_sc_blocks: BTreeMap::new(),
+        last_mc_blocks: BTreeMap::new(),
+    };
+    let (fixture_storage, _fixture_dir) = crate::test_utils::prepare_test_storage().await?;
+    let fixture_id = include_str!("../../../../test/data/first_block_id.txt")
+        .trim()
+        .parse::<BlockId>()?;
+    let fixture_config = fixture_storage
+        .shard_state_storage()
+        .load_state(fixture_id.seqno, &fixture_id)
+        .await?
+        .state_extra()?
+        .config
+        .clone();
+    let mut key_config = fixture_config.clone();
+    let mut consensus_config = key_config.get_consensus_config()?;
+    consensus_config.clock_skew_millis =
+        NonZeroU16::new(consensus_config.clock_skew_millis.get() + 1).unwrap();
+    key_config.set_consensus_config(&consensus_config)?;
+    assert_ne!(fixture_config, key_config);
+
+    let sc = blocks.gen_shard_block(
+        shard,
+        1,
+        (blocks.last_sc_block_id, 0),
+        (blocks.last_mc_block_id, 0),
+        0,
+    );
+    let sc = blocks.store_as_candidate(sc).block_stuff;
+    let mut mc1 =
+        blocks.gen_master_block(1, (blocks.last_mc_block_id, 0), &sc.data, true, false, 0);
+    set_created_mc_config(&mut mc1, &fixture_config, (0, 0), &state_adapter)?;
+    blocks
+        .store_as_received(mc1.block_stuff.id(), mc1.clone())
+        .await;
+
+    let mut mc2 = blocks.gen_master_block(
+        2,
+        mc1.block_stuff.prev_block_info(),
+        &sc.data,
+        false,
+        true,
+        0,
+    );
+    set_created_mc_config(&mut mc2, &key_config, (1, 1), &state_adapter)?;
+    if locally_collated {
+        blocks.store_as_candidate(mc2.clone());
+    } else {
+        blocks.save_last_info(&mc2.block_stuff);
+    }
+    let mut mc3 = blocks.gen_master_block(
+        3,
+        mc2.block_stuff.prev_block_info(),
+        &sc.data,
+        false,
+        false,
+        0,
+    );
+    set_created_mc_config(&mut mc3, &key_config, (1, 1), &state_adapter)?;
+
+    let delayed = if locally_collated {
+        Some(McData::load_from_state(
+            &mc2.state_stuff,
+            None,
+            Default::default(),
+        )?)
+    } else {
+        None
+    };
+
+    let manager = Arc::new(CleanupTestCollationManager {
+        keypair: Arc::new(KeyPair::from(&SecretKey::from_bytes([7; 32]))),
+        config: Arc::new(CollatorConfig::default()),
+        state_node_adapter: state_adapter,
+        state_event_receiver: Mutex::new(None),
+        mpool_adapter: MempoolAdapterStubImpl::with_stub_externals(None),
+        mq_adapter,
+        collator_factory: CollatorStdImplFactory {
+            wu_tuner_event_sender: None,
+        },
+        validator: Arc::new(NoopValidator),
+        cancel_validation_runner: Default::default(),
+        active_collation_sessions: Default::default(),
+        active_collators: Default::default(),
+        blocks_cache: blocks.blocks_cache.clone(),
+        last_processed_mc_block_id: Default::default(),
+        collation_sync_state: Default::default(),
+        validator_set_cache: Default::default(),
+        mempool_config_override: None,
+        delayed_mc_state_update: Arc::new(Mutex::new(delayed)),
+    });
+    manager
+        .collation_sync_state
+        .lock()
+        .last_synced_to_mc_block_id = Some(*mc1.block_stuff.id());
+
+    let batch = batch_seqnos
+        .iter()
+        .map(|seqno| match seqno {
+            1 => received_ctx(&mc1),
+            2 => received_ctx(&mc2),
+            3 => received_ctx(&mc3),
+            _ => unreachable!(),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let batches = if sequential {
+        batch.into_iter().map(|ctx| vec![ctx]).collect::<Vec<_>>()
+    } else {
+        vec![batch]
+    };
+    let mut handled_key_block = false;
+    for next_batch in batches {
+        let contains_key_block = next_batch.iter().any(|ctx| ctx.state.block_id().seqno == 2);
+        let last = *next_batch.last().unwrap().state.block_id();
+        manager.update_last_received_mc_block_seqno(&last);
+        let result = manager.handle_blocks_from_bc_batch(next_batch).await?;
+        if locally_collated && contains_key_block {
+            assert!(!result.collator_tasks.is_empty(), "batch={batch_seqnos:?}");
+            assert_eq!(
+                *manager.last_processed_mc_block_id.lock(),
+                Some(*mc2.block_stuff.id())
+            );
+            assert!(manager.delayed_mc_state_update.lock().is_none());
+            handled_key_block = true;
+        }
+        if let Some(action) = result.cancel_action {
+            if contains_key_block && !locally_collated {
+                let ActionAfterCancel::SyncToAppliedMcBlock {
+                    trigger_block_id_short,
+                    applied_range,
+                    process_state_update_mode,
+                    ..
+                } = &action
+                else {
+                    panic!("key block must request sync: batch={batch_seqnos:?}");
+                };
+                assert_eq!(trigger_block_id_short.seqno, last.seqno);
+                assert_eq!(applied_range.unwrap().1, last.seqno);
+                assert!(matches!(
+                    process_state_update_mode,
+                    ProcessMcStateUpdateMode::StartCollation { .. }
+                ));
+                handled_key_block = true;
+            }
+            let tasks = manager.handle_collation_cancel_action(action).await?;
+            if contains_key_block && !locally_collated {
+                assert!(!tasks.is_empty(), "batch={batch_seqnos:?}");
+                assert_eq!(*manager.last_processed_mc_block_id.lock(), Some(last));
+                assert!(!manager.active_collators.is_empty());
+                assert!(
+                    manager
+                        .active_collators
+                        .iter()
+                        .all(|entry| entry.state != super::CollatorState::Waiting)
+                );
+            }
+        }
+    }
+    assert!(handled_key_block, "batch={batch_seqnos:?}");
+
+    let sessions = manager
+        .active_collation_sessions
+        .read()
+        .iter()
+        .map(|(shard, session)| (*shard, session.get_validation_session_id()))
+        .collect::<BTreeMap<_, _>>();
+    assert!(sessions.values().all(|session_id| *session_id == (1, 1)));
+    let collators = manager
+        .active_collators
+        .iter()
+        .map(|entry| (*entry.key(), entry.state))
+        .collect::<BTreeMap<_, _>>();
+    assert!(!sessions.is_empty());
+    assert!(!collators.is_empty());
+    Ok(KeyBlockCaseOutcome {
+        sessions,
+        collators,
+        last_processed_mc_block_id: *manager.last_processed_mc_block_id.lock(),
+        delayed_mc_state_update_pending: manager.delayed_mc_state_update.lock().is_some(),
+    })
+}
+
+fn received_ctx(block: &CreatedBlockInfo<EnqueuedMessage>) -> Result<HandledBlockFromBcCtx> {
+    Ok(HandledBlockFromBcCtx {
+        mc_block_id: *block.block_stuff.id(),
+        state: block.state_stuff.clone(),
+        processed_upto: block.state_stuff.state().processed_upto.load()?,
+    })
+}
+
+fn set_created_mc_config(
+    block: &mut CreatedBlockInfo<EnqueuedMessage>,
+    config: &BlockchainConfig,
+    session_id: ValidationSessionId,
+    adapter: &TestStateNodeAdapter,
+) -> Result<()> {
+    let id = *block.block_stuff.id();
+    let mut state = block.state_stuff.state().clone();
+    let mut extra = state.load_custom()?.unwrap();
+    extra.config = config.clone();
+    extra.validator_info.catchain_seqno = session_id.0;
+    extra.consensus_info.vset_switch_round = session_id.1;
+    state.custom = Some(Lazy::new(&extra)?);
+    let root = CellBuilder::build_from(&state)?;
+    block.state_stuff = ShardStateStuff::from_state_and_root(
+        &id,
+        Box::new(state),
+        root,
+        block.state_stuff.ref_mc_state_handle().clone(),
+    )?;
+    adapter
+        .storage
+        .get_mut(&id.shard)
+        .unwrap()
+        .get_mut(&id.seqno)
+        .unwrap()
+        .0 = block.state_stuff.clone();
+    Ok(())
+}
 
 #[test]
 fn test_detect_next_collation_step() {
