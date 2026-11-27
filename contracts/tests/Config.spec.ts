@@ -1,4 +1,5 @@
 import { address, beginCell, Cell, Dictionary, toNano } from "@ton/core";
+import assert from "assert";
 import {
   Blockchain,
   createShardAccount,
@@ -118,6 +119,78 @@ describe("Config", () => {
     expect(newVsetInfo.currentHash).toEqual(oldVsetInfo.nextHash);
     expect(newVsetInfo.prevHash).toEqual(oldVsetInfo.currentHash);
     expect(newVsetInfo.nextHash).toBeUndefined();
+  });
+
+  it("rotates a 1000-validator set within special gas limits", async () => {
+    const nextVset = await makeStubValidatorSet({
+      utimeSince: 11,
+      utimeUntil: 20,
+      validatorCount: 1000,
+    });
+    const nextCell = beginCell().store(storeValidatorSet(nextVset)).endCell();
+    params.setNextVset(nextCell);
+    blockchain.setConfig(params.toCell());
+    const data = await getters(blockchain, config).getData();
+    data.configRoot.set(36, nextCell);
+    await blockchain.setShardAccount(
+      CONFIG_ADDR,
+      createShardAccount({
+        address: CONFIG_ADDR,
+        balance: toNano(500),
+        code,
+        data: beginCell().store(storeConfigData(data)).endCell(),
+      }),
+    );
+    config = await blockchain.getContract(CONFIG_ADDR);
+
+    blockchain.now = 11;
+    const tick = await config.runTickTock("tick");
+    assert(tick.description.type === "tick-tock");
+    assert(tick.description.computePhase.type === "vm");
+    console.log(`K1 gas config rotation 1000 validators: ${tick.description.computePhase.gasUsed}`);
+    expect(tick.description.aborted).toBe(false);
+    expect((await getters(blockchain, config).getParams()).getCurrentVsetHash())
+      .toEqual(nextCell.hash());
+  });
+
+  it("syncs one proposal in a 1000-proposal dictionary", async () => {
+    const data = await getters(blockchain, config).getData();
+    const currentHash = bufferToBigInt(params.getCurrentVsetHash()!);
+    for (let i = 0; i < 1000; i++) {
+      data.proposals.set(((1n << 256n) * BigInt(i)) / 1000n, {
+        expireAt: 1000,
+        content: {
+          paramIdx: 101,
+          paramValue: beginCell().storeUint(i, 16).endCell(),
+          prevParamValueHash: null,
+        },
+        isCritical: false,
+        voters: Dictionary.empty(),
+        weightRemaining: 8n,
+        vsetId: currentHash,
+        roundsRemaining: 2,
+        wins: 0,
+        losses: 0,
+      });
+    }
+    await blockchain.setShardAccount(
+      CONFIG_ADDR,
+      createShardAccount({
+        address: CONFIG_ADDR,
+        balance: toNano(500),
+        code,
+        data: beginCell().store(storeConfigData(data)).endCell(),
+      }),
+    );
+    config = await blockchain.getContract(CONFIG_ADDR);
+
+    blockchain.now = 1;
+    const tick = await config.runTickTock("tick");
+    assert(tick.description.type === "tick-tock");
+    assert(tick.description.computePhase.type === "vm");
+    console.log(`K1 gas config tick 1000 proposals: ${tick.description.computePhase.gasUsed}`);
+    expect(tick.description.aborted).toBe(false);
+    expect((await getters(blockchain, config).getData()).proposals.size).toBe(1000);
   });
 
   it("should set next vset", async () => {
