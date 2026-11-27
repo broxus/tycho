@@ -14,6 +14,7 @@ use scc::TreeIndex;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
+use tycho_block_util::block::weight_threshold;
 use tycho_crypto::ed25519::KeyPair;
 use tycho_network::{OverlayId, PeerId, PrivateOverlay};
 use tycho_slasher_traits::{BlockValidationScope, ValidatorEvents, ValidatorSessionScope};
@@ -71,8 +72,12 @@ impl ValidatorSession {
             validators.insert(validator_info.peer_id, validator_info);
         }
 
-        let max_weight = validators.values().map(|v| v.weight).sum::<u64>();
-        let weight_threshold = max_weight.saturating_mul(2) / 3 + 1;
+        let max_weight = validators.values().try_fold(0u64, |total, validator| {
+            total
+                .checked_add(validator.weight)
+                .ok_or_else(|| anyhow::anyhow!("validator set total weight overflow"))
+        })?;
+        let weight_threshold = weight_threshold(max_weight);
 
         let peer_id = net_context.network.peer_id();
         let (own_weight, own_validator_idx) = match validators.remove(peer_id) {
@@ -1005,4 +1010,27 @@ enum ValidationError {
     InvalidSignature,
     #[error("signature has changed since the last exchange")]
     SignatureChanged,
+}
+
+#[cfg(test)]
+mod tests {
+    use tycho_block_util::block::weight_threshold;
+
+    #[test]
+    fn weight_threshold_is_strict_two_thirds_at_u64_boundaries() {
+        for total_weight in [
+            1u64 << 60,
+            u64::MAX / 3,
+            u64::MAX / 3 + 1,
+            u64::MAX / 2 + 2,
+            u64::MAX,
+        ] {
+            let expected = ((total_weight as u128 * 2) / 3 + 1) as u64;
+            assert_eq!(
+                weight_threshold(total_weight),
+                expected,
+                "incorrect threshold for total weight {total_weight}",
+            );
+        }
+    }
 }

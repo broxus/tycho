@@ -4110,6 +4110,7 @@ dependencies = [
  "rayon",
  "thiserror 2.0.18",
  "tl-proto",
+ "tycho-crypto",
  "tycho-storage-traits",
  "tycho-types",
  "tycho-util",

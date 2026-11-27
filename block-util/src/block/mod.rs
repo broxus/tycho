@@ -11,6 +11,13 @@ pub use self::top_blocks::{ShardHeights, TopBlocks, TopBlocksShortIdsIter};
 
 mod block_id_ext;
 mod block_proof_stuff;
+
+/// Strict two-thirds threshold for a validator set with the given total weight.
+pub fn weight_threshold(total_weight: u64) -> u64 {
+    ((u128::from(total_weight) * 2) / 3 + 1)
+        .try_into()
+        .expect("strict two-thirds threshold fits in u64")
+}
 mod block_stuff;
 mod top_blocks;
 

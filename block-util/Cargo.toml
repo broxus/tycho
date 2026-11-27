@@ -37,6 +37,7 @@ tycho-util = { workspace = true }
 [dev-dependencies]
 base64 = { workspace = true }
 criterion = { workspace = true }
+tycho-crypto = { workspace = true }
 
 [features]
 default = ["storage"]
