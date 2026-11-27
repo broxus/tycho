@@ -116,17 +116,19 @@ impl ConfigContract<'_> {
         validator_idx: u16,
         proposal_hash: &HashBytes,
         vset_id: &HashBytes,
+        instance_id: u64,
         keypair: &ed25519::KeyPair,
         signature_context: SignatureContext,
     ) -> Cell {
         const TAG: u32 = 0x566f7465;
         const SIGNED_VOTE_TAG: u32 = 0x566f7445;
 
-        let mut signed_data = Vec::with_capacity(4 + 2 + 32 + 32);
+        let mut signed_data = Vec::with_capacity(4 + 2 + 32 + 32 + 8);
         signed_data.extend_from_slice(&SIGNED_VOTE_TAG.to_be_bytes());
         signed_data.extend_from_slice(&validator_idx.to_be_bytes());
         signed_data.extend_from_slice(proposal_hash.as_slice());
         signed_data.extend_from_slice(vset_id.as_slice());
+        signed_data.extend_from_slice(&instance_id.to_be_bytes());
 
         let signature = {
             let to_sign = signature_context.apply(&signed_data);
@@ -145,6 +147,8 @@ impl ConfigContract<'_> {
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfigProposal {
     pub expire_at: u32,
+    #[serde(with = "tycho_util::serde_helpers::string")]
+    pub instance_id: u64,
     pub is_critical: bool,
     pub param_idx: i32,
     #[serde(with = "Boc")]
@@ -186,11 +190,13 @@ impl FromStackValue for ConfigProposal {
         let mut tuple = LazyTuple::from_stack_value(value)?;
 
         let expire_at = tuple.read_next::<u32>()?;
+        let instance_id = tuple.read_next::<u64>()?;
         let is_critical = tuple.read_next::<bool>()?;
         let mut content = tuple.read_next::<LazyTuple>()?;
 
         Ok(Self {
             expire_at,
+            instance_id,
             is_critical,
             param_idx: content.read_next()?,
             param_value: content.read_next()?,
@@ -231,8 +237,15 @@ mod tests {
         let proposal_hash = HashBytes::from([0x22; 32]);
         let vset_id = HashBytes::from([0x33; 32]);
         let context = SignatureContext::new_with_signature_domain(-239);
-        let payload =
-            ConfigContract::create_vote_payload(7, 3, &proposal_hash, &vset_id, &keypair, context);
+        let payload = ConfigContract::create_vote_payload(
+            7,
+            3,
+            &proposal_hash,
+            &vset_id,
+            0x1020_3040_5060_7080,
+            &keypair,
+            context,
+        );
 
         let mut cs = payload.as_slice().unwrap();
         assert_eq!(cs.load_u32().unwrap(), OP);
@@ -242,11 +255,12 @@ mod tests {
         let mut wire_vote = [0u8; 38];
         cs.load_raw(&mut wire_vote, 38 * 8).unwrap();
 
-        let mut signed_data = Vec::with_capacity(70);
+        let mut signed_data = Vec::with_capacity(78);
         signed_data.extend_from_slice(&SIGNED_VOTE_TAG.to_be_bytes());
         signed_data.extend_from_slice(&3u16.to_be_bytes());
         signed_data.extend_from_slice(proposal_hash.as_slice());
         signed_data.extend_from_slice(vset_id.as_slice());
+        signed_data.extend_from_slice(&0x1020_3040_5060_7080u64.to_be_bytes());
         assert_eq!(&wire_vote, &signed_data[..38]);
         assert!(
             keypair
@@ -254,7 +268,7 @@ mod tests {
                 .verify_raw(&context.apply(&signed_data), &signature)
         );
 
-        signed_data[69] ^= 1;
+        signed_data[77] ^= 1;
         assert!(
             !keypair
                 .public_key
@@ -267,6 +281,7 @@ mod tests {
         let proposal = ConfigProposal::from_stack_value(tycho_vm::RcStackValue::new_dyn_value(
             tycho_vm::tuple![
                 int 123,
+                int 456,
                 int -1,
                 [int ConfigContract::PARAM_IDX_OWN_PUBKEY, null, null],
                 int 0x1122,
@@ -280,6 +295,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(proposal.expire_at, 123);
+        assert_eq!(proposal.instance_id, 456);
         assert!(proposal.is_critical);
         assert_eq!(proposal.param_idx, ConfigContract::PARAM_IDX_OWN_PUBKEY);
         assert!(proposal.param_value.is_none());

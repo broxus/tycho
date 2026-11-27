@@ -75,6 +75,7 @@ tycho-wu-tuner = { workspace = true }
 
 [dev-dependencies]
 tycho-collator = { workspace = true, features = ["test"] }
+tycho-executor = { workspace = true }
 tycho-util = { workspace = true, features = ["test"] }
 
 [build-dependencies]

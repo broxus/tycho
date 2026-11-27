@@ -436,6 +436,8 @@ struct ParsedConfigProposal {
     action: ParsedConfigProposalValue,
     expire_at: u32,
     #[serde(with = "serde_helpers::string")]
+    instance_id: u64,
+    #[serde(with = "serde_helpers::string")]
     until_expire_at: humantime::FormattedDuration,
     prev_param_value_hash: Option<HashBytes>,
     vset_id: HashBytes,
@@ -469,6 +471,7 @@ impl ParsedConfigProposal {
             is_critical: proposal.is_critical,
             action,
             expire_at: proposal.expire_at,
+            instance_id: proposal.instance_id,
             until_expire_at: humantime::format_duration(until_expire_at),
             prev_param_value_hash: proposal.prev_param_value_hash,
             vset_id: proposal.vset_id,
@@ -649,6 +652,21 @@ enum CmdGenProposalAction {
         #[clap(flatten)]
         args: CmdGenProposalArgs,
     },
+    /// Remove a non-mandatory blockchain config parameter
+    RemoveParam {
+        /// parameter index
+        param: i32,
+
+        /// do not require the exact value to be removed
+        #[clap(long)]
+        ignore_prev_value: bool,
+
+        #[clap(flatten)]
+        admission: AdmissionArgs,
+
+        #[clap(flatten)]
+        args: CmdGenProposalArgs,
+    },
     /// Set blockchain config key
     SetMasterKey {
         /// new public key
@@ -727,6 +745,15 @@ impl CmdGenProposal {
                 };
                 use_prev_value_hash = !ignore_prev_value;
                 (param, value, args, Some(admission))
+            }
+            CmdGenProposalAction::RemoveParam {
+                param,
+                ignore_prev_value,
+                admission,
+                args,
+            } => {
+                use_prev_value_hash = !ignore_prev_value;
+                (param, None, args, Some(admission))
             }
             CmdGenProposalAction::SetMasterKey { pubkey, args } => {
                 let pubkey = parse_public_key(pubkey.as_bytes(), false)?;
@@ -947,6 +974,7 @@ impl CmdGenProposalVote {
             validator_idx,
             &self.hash,
             &vset_id,
+            proposal.instance_id,
             &keypair,
             signature_context,
         );
@@ -1062,7 +1090,7 @@ async fn prepare_action(
     Ok(seqno)
 }
 
-fn create_message(
+pub(crate) fn create_message(
     seqno: u32,
     config_addr: &StdAddr,
     action: Action,

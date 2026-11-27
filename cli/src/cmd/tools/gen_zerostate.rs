@@ -1041,6 +1041,692 @@ mod tests {
     use super::*;
 
     #[test]
+    fn embedded_config_accepts_cli_master_action_with_signature_id() -> Result<()> {
+        use tycho_executor::{Executor, ExecutorInspector, ExecutorParams, ParsedConfig};
+
+        let now = 1_700_000_000;
+        let master = ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
+        let mut genesis = ZerostateConfig::default();
+        genesis.global_id = -239;
+        genesis.config_public_key = Some(master.public_key);
+        genesis.minter_public_key = Some(master.public_key);
+        genesis.validators = (1..=4)
+            .map(|n| ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([n; 32])))
+            .collect();
+        let mut version = genesis.params.get_global_version()?;
+        version.capabilities |= GlobalCapability::CapSignatureWithId;
+        genesis.params.set_global_version(&version)?;
+        genesis.prepare_config_params(now)?;
+        genesis.add_required_accounts()?;
+        let state = genesis.build_masterchain_state(now)?;
+        let config = state.load_custom()?.unwrap().config;
+        let account_address = StdAddr::new(-1, config.address);
+        let (_, account) = state.load_accounts()?.get(&config.address)?.unwrap();
+        let context = SignatureContext {
+            global_id: -239,
+            capabilities: version.capabilities,
+        };
+        let unsigned_context = SignatureContext::empty();
+        let (unsigned_message, _) = super::super::bc::create_message(
+            0,
+            &account_address,
+            super::super::bc::Action::SubmitParam {
+                index: 3,
+                value: CellBuilder::build_from(42u32)?,
+            },
+            &master,
+            unsigned_context,
+            60,
+        )?;
+        let action = super::super::bc::Action::SubmitParam {
+            index: 3,
+            value: CellBuilder::build_from(42u32)?,
+        };
+        let (message, _) = super::super::bc::create_message(
+            0,
+            &account_address,
+            action,
+            &master,
+            context,
+            60,
+        )?;
+        let message = CellBuilder::build_from(message.as_ref())?;
+        let params = ExecutorParams {
+            block_unixtime: now,
+            vm_modifiers: tycho_vm::BehaviourModifiers {
+                signature_with_id: Some(-239),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let parsed_config = ParsedConfig::parse(config.clone(), now)?;
+        let mut rejected = ExecutorInspector::default();
+        let bad_message = CellBuilder::build_from(unsigned_message.as_ref())?;
+        assert!(
+            Executor::new(&params, &parsed_config)
+                .begin_ordinary_ext(
+                    &account_address,
+                    true,
+                    bad_message,
+                    &account,
+                    Some(&mut rejected),
+                )
+                .is_err()
+        );
+        assert_eq!(rejected.exit_code, Some(34));
+        let mut inspector = ExecutorInspector::default();
+        let pending = Executor::new(&params, &parsed_config)
+            .begin_ordinary_ext(&account_address, true, message, &account, Some(&mut inspector));
+        let output = pending
+            .with_context(|| format!("config action exit code: {:?}", inspector.exit_code))?
+            .commit()?;
+        let updated = output.new_state.load_account()?.unwrap();
+        let updated_config = crate::util::config::ConfigContract(&updated).make_blockchain_config()?;
+        assert_eq!(updated_config.params.get_raw_cell(3)?, Some(CellBuilder::build_from(42u32)?));
+
+        let new_master = ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([0x44; 32]));
+        let elector_code = Boc::decode(include_bytes!("../../../res/elector_code.boc"))?;
+        let config_code = Boc::decode(include_bytes!("../../../res/config_code.boc"))?;
+        for (index, action) in [
+            super::super::bc::Action::UpdateMasterKey { pubkey: new_master },
+            super::super::bc::Action::UpdateElectorCode {
+                code: elector_code,
+                params: None,
+            },
+            super::super::bc::Action::UpdateConfigCode {
+                code: config_code.clone(),
+                params: None,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (message, _) = super::super::bc::create_message(
+                0,
+                &account_address,
+                action,
+                &master,
+                context,
+                60,
+            )?;
+            let message = CellBuilder::build_from(message.as_ref())?;
+            let output = Executor::new(&params, &parsed_config)
+                .begin_ordinary(&account_address, true, message, &account)?
+                .commit()?;
+            let updated = output.new_state.load_account()?.unwrap();
+            let AccountState::Active(init) = updated.state else {
+                panic!("config is not active");
+            };
+            let data = init.data.unwrap();
+            let mut data = data.as_slice()?;
+            data.load_reference()?;
+            assert_eq!(data.load_u32()?, 1);
+            match index {
+                0 => assert_eq!(data.load_u256()?, HashBytes(new_master.to_bytes())),
+                1 => {
+                    let elector_hash = state
+                        .load_custom()?
+                        .unwrap()
+                        .config
+                        .get_elector_address()?;
+                    let elector_address = StdAddr::new(-1, elector_hash);
+                    let (_, elector) = state.load_accounts()?.get(&elector_hash)?.unwrap();
+                    let upgrade = output.transaction_meta.out_msgs.first().unwrap().clone();
+                    let installed = Executor::new(&params, &parsed_config)
+                        .begin_ordinary(&elector_address, false, upgrade, &elector)?
+                        .commit()?;
+                    let installed = installed.new_state.load_account()?.unwrap();
+                    assert_eq!(account_code_hash(installed), *Boc::decode(include_bytes!("../../../res/elector_code.boc"))?.repr_hash());
+                }
+                2 => assert_eq!(init.code.unwrap().repr_hash(), config_code.repr_hash()),
+                _ => unreachable!(),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_config_accepts_cli_proposal_and_vote() -> Result<()> {
+        use tycho_executor::{Executor, ExecutorInspector, ExecutorParams, ParsedConfig};
+
+        let now = 1_700_000_000;
+        let master = ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
+        let validator = ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([1; 32]));
+        let mut genesis = ZerostateConfig::default();
+        genesis.global_id = -239;
+        genesis.config_public_key = Some(master.public_key);
+        genesis.minter_public_key = Some(master.public_key);
+        genesis.validators = (1..=4)
+            .map(|n| ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([n; 32])))
+            .collect();
+        let mut version = genesis.params.get_global_version()?;
+        version.capabilities |= GlobalCapability::CapSignatureWithId;
+        genesis.params.set_global_version(&version)?;
+        genesis.prepare_config_params(now)?;
+        genesis.add_required_accounts()?;
+        let state = genesis.build_masterchain_state(now)?;
+        let config = state.load_custom()?.unwrap().config;
+        let address = StdAddr::new(-1, config.address);
+        let (_, account) = state.load_accounts()?.get(&config.address)?.unwrap();
+        let params = ExecutorParams {
+            block_unixtime: now,
+            vm_modifiers: tycho_vm::BehaviourModifiers {
+                signature_with_id: Some(-239),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let parsed_config = ParsedConfig::parse(config, now)?;
+        let source = StdAddr::new(-1, HashBytes([0xaa; 32]));
+        let raw = crate::util::config::ConfigContract::create_proposal_raw_content(
+            3,
+            Some(CellBuilder::build_from(43u32)?),
+            None,
+        );
+        let hash = *raw.repr_hash();
+        let body = crate::util::config::ConfigContract::create_proposal_payload(
+            1,
+            1_000_000,
+            raw,
+            false,
+        );
+        let message = OwnedMessage {
+            info: MsgInfo::Int(IntMsgInfo {
+                src: source.clone().into(),
+                dst: address.clone().into(),
+                value: Tokens::new(10_000_000_000).into(),
+                bounce: false,
+                ..Default::default()
+            }),
+            init: None,
+            body: body.into(),
+            layout: None,
+        };
+        let output = Executor::new(&params, &parsed_config)
+            .begin_ordinary(&address, false, message, &account)?
+            .commit()?;
+        let updated = output.new_state.load_account()?.unwrap();
+        let contract = crate::util::config::ConfigContract(&updated);
+        let proposal = contract.get_proposal(&hash)?.expect("proposal not stored");
+        assert_eq!(proposal.param_idx, 3);
+        assert_eq!(proposal.expire_at, now + 1_000_000);
+        assert!(proposal.instance_id > 0);
+        assert!(contract.get_proposals()?.contains_key(&hash));
+
+        let signature_context = SignatureContext {
+            global_id: -239,
+            capabilities: version.capabilities,
+        };
+        let bad_vote = crate::util::config::ConfigContract::create_vote_payload(
+            2,
+            0,
+            &hash,
+            &proposal.vset_id,
+            proposal.instance_id,
+            &validator,
+            SignatureContext::empty(),
+        );
+        let bad_message = OwnedMessage {
+            info: MsgInfo::Int(IntMsgInfo {
+                src: source.clone().into(),
+                dst: address.clone().into(),
+                value: Tokens::new(1_000_000_000).into(),
+                bounce: false,
+                ..Default::default()
+            }),
+            init: None,
+            body: bad_vote.into(),
+            layout: None,
+        };
+        let mut rejected = ExecutorInspector::default();
+        let bad_output = Executor::new(&params, &parsed_config)
+            .begin_ordinary_ext(
+                &address,
+                false,
+                bad_message,
+                &output.new_state,
+                Some(&mut rejected),
+            )?
+            .commit()?;
+        assert_eq!(rejected.exit_code, Some(34));
+        let bad_account = bad_output.new_state.load_account()?.unwrap();
+        assert!(
+            crate::util::config::ConfigContract(&bad_account)
+                .get_proposal(&hash)?
+                .unwrap()
+                .voters
+                .is_empty()
+        );
+        let vote = crate::util::config::ConfigContract::create_vote_payload(
+            2,
+            0,
+            &hash,
+            &proposal.vset_id,
+            proposal.instance_id,
+            &validator,
+            signature_context,
+        );
+        let message = OwnedMessage {
+            info: MsgInfo::Int(IntMsgInfo {
+                src: source.clone().into(),
+                dst: address.clone().into(),
+                value: Tokens::new(1_000_000_000).into(),
+                bounce: false,
+                ..Default::default()
+            }),
+            init: None,
+            body: vote.into(),
+            layout: None,
+        };
+        let output = Executor::new(&params, &parsed_config)
+            .begin_ordinary(&address, false, message, &output.new_state)?
+            .commit()?;
+        let voted = output.new_state.load_account()?.unwrap();
+        let voted = crate::util::config::ConfigContract(&voted)
+            .get_proposal(&hash)?
+            .expect("proposal disappeared after one vote");
+        assert_eq!(voted.voters, vec![0]);
+        assert!(voted.weight_remaining < proposal.weight_remaining);
+
+        let raw = crate::util::config::ConfigContract::create_proposal_raw_content(40, None, None);
+        let remove_hash = *raw.repr_hash();
+        let body = crate::util::config::ConfigContract::create_proposal_payload(
+            3,
+            1_000_000,
+            raw,
+            false,
+        );
+        let remove_message = OwnedMessage {
+            info: MsgInfo::Int(IntMsgInfo {
+                src: source.into(),
+                dst: address.clone().into(),
+                value: Tokens::new(10_000_000_000).into(),
+                bounce: false,
+                ..Default::default()
+            }),
+            init: None,
+            body: body.into(),
+            layout: None,
+        };
+        let removed = Executor::new(&params, &parsed_config)
+            .begin_ordinary(&address, false, remove_message, &output.new_state)?
+            .commit()?;
+        let removed = removed.new_state.load_account()?.unwrap();
+        let proposal = crate::util::config::ConfigContract(&removed)
+            .get_proposal(&remove_hash)?
+            .expect("removal proposal not stored");
+        assert_eq!(proposal.param_idx, 40);
+        assert!(proposal.param_value.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_elector_accepts_cli_stake_with_signature_id() -> Result<()> {
+        use tycho_executor::{Executor, ExecutorParams, ParsedConfig};
+        use tycho_types::abi::{AbiValue, AbiVersion, FromAbi, IntoAbi, WithAbiType};
+
+        let now = 1_700_000_000;
+        let master = ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
+        let validator = ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([1; 32]));
+        let mut genesis = ZerostateConfig::default();
+        genesis.global_id = -239;
+        genesis.config_public_key = Some(master.public_key);
+        genesis.minter_public_key = Some(master.public_key);
+        genesis.validators = (1..=4)
+            .map(|n| ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([n; 32])))
+            .collect();
+        let mut version = genesis.params.get_global_version()?;
+        version.capabilities |= GlobalCapability::CapSignatureWithId;
+        genesis.params.set_global_version(&version)?;
+        genesis.prepare_config_params(now)?;
+        genesis.add_required_accounts()?;
+        let state = genesis.build_masterchain_state(now)?;
+        let config = state.load_custom()?.unwrap().config;
+        let elector_hash = config.params.get::<ConfigParam1>()?.unwrap();
+        let address = StdAddr::new(-1, elector_hash);
+        let (_, account) = state.load_accounts()?.get(&elector_hash)?.unwrap();
+        let params = ExecutorParams {
+            block_unixtime: now,
+            vm_modifiers: tycho_vm::BehaviourModifiers {
+                signature_with_id: Some(-239),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let parsed_config = ParsedConfig::parse(config.clone(), now)?;
+        let tick = Executor::new(&params, &parsed_config)
+            .begin_tick_tock(&address, TickTock::Tick, &account)?
+            .commit()?;
+        let tick_account = tick.new_state.load_account()?.unwrap();
+        let AccountState::Active(tick_init) = tick_account.state else {
+            panic!("elector is not active");
+        };
+        let tick_cell = tick_init.data.unwrap();
+        let mut tick_data = tick_cell.as_slice()?;
+        assert!(tick_data.load_bit()?);
+        let election = tick_data.load_reference_cloned()?;
+        let election_id = election.as_slice()?.load_u32()?;
+        let wallet = StdAddr::new(-1, HashBytes([0xaa; 32]));
+        let stake = 30_000_000_000_000u128;
+        let signature_context = SignatureContext {
+            global_id: -239,
+            capabilities: version.capabilities,
+        };
+        for (context, expected_members) in [
+            (SignatureContext::empty(), 0),
+            (signature_context, 1),
+        ] {
+            let (body, amount) = crate::cmd::elect::make_test_stake_message(
+                &address,
+                &wallet,
+                &validator,
+                election_id,
+                stake,
+                context,
+            );
+            let message = OwnedMessage {
+                info: MsgInfo::Int(IntMsgInfo {
+                    src: wallet.clone().into(),
+                    dst: address.clone().into(),
+                    value: Tokens::new(amount).into(),
+                    bounce: true,
+                    ..Default::default()
+                }),
+                init: None,
+                body: body.into(),
+                layout: None,
+            };
+            let output = Executor::new(&params, &parsed_config)
+                .begin_ordinary(&address, false, message, &tick.new_state)?
+                .commit()?;
+            let updated = output.new_state.load_account()?.unwrap();
+            let AccountState::Active(init) = updated.state else {
+                panic!("elector is not active");
+            };
+            let data = init.data.unwrap();
+            let decoded = AbiValue::load_partial(
+                &crate::util::elector::data::PartialElectorData::abi_type(),
+                AbiVersion::V2_1,
+                &mut data.as_slice()?,
+            )?;
+            let decoded = crate::util::elector::data::PartialElectorData::from_abi(decoded)?;
+            assert_eq!(decoded.current_election.unwrap().0.members.len(), expected_members);
+        }
+
+        let network = tycho_control::proto::ParsedBlockchainConfigResponse {
+            global_id: -239,
+            mc_seqno: 0,
+            gen_utime: now,
+            config: config.clone(),
+        };
+        for (capabilities, expected_members) in [
+            (GlobalCapabilities::new(0), 0),
+            (version.capabilities, 1),
+        ] {
+            let request = tycho_control::proto::ElectionsPayloadRequest {
+                election_id,
+                address: wallet.address,
+                stake_factor: 0x1_0000,
+                public_key: HashBytes(validator.public_key.to_bytes()),
+                adnl_addr: HashBytes(validator.public_key.to_bytes()),
+                global_id: -239,
+                capabilities: capabilities.into_inner(),
+            };
+            let signed = request.sign_for_network(&validator, &network);
+            if expected_members == 0 {
+                assert!(signed.is_err());
+                continue;
+            }
+            let signed = signed?;
+            let body = crate::util::elector::methods::participate_in_elections()
+                .encode_internal_input(&[
+                    crate::util::elector::methods::ParticiateInElectionsInput {
+                        query_id: 1,
+                        validator_key: signed.public_key,
+                        stake_at: election_id,
+                        stake_factor: request.stake_factor,
+                        adnl_addr: request.adnl_addr,
+                        signature: signed.signature.to_vec(),
+                    }
+                    .into_abi()
+                    .named("input"),
+                ])?
+                .build()?;
+            let message = OwnedMessage {
+                info: MsgInfo::Int(IntMsgInfo {
+                    src: wallet.clone().into(),
+                    dst: address.clone().into(),
+                    value: Tokens::new(stake + 1_000_000_000).into(),
+                    bounce: true,
+                    ..Default::default()
+                }),
+                init: None,
+                body: body.into(),
+                layout: None,
+            };
+            let output = Executor::new(&params, &parsed_config)
+                .begin_ordinary(&address, false, message, &tick.new_state)?
+                .commit()?;
+            let updated = output.new_state.load_account()?.unwrap();
+            let AccountState::Active(init) = updated.state else {
+                panic!("elector is not active");
+            };
+            let data = init.data.unwrap();
+            let decoded = AbiValue::load_partial(
+                &crate::util::elector::data::PartialElectorData::abi_type(),
+                AbiVersion::V2_1,
+                &mut data.as_slice()?,
+            )?;
+            let decoded = crate::util::elector::data::PartialElectorData::from_abi(decoded)?;
+            assert_eq!(decoded.current_election.unwrap().0.members.len(), expected_members);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_elector_releases_credit_for_cli_recovery_message() -> Result<()> {
+        use tycho_executor::{Executor, ExecutorParams, ParsedConfig};
+        use tycho_types::abi::{AbiValue, AbiVersion, FromAbi, WithAbiType};
+
+        let now = 1_700_000_000;
+        let mut params = make_default_params()?;
+        params.set_global_id(-239)?;
+        let mut version = params.get_global_version()?;
+        version.capabilities |= GlobalCapability::CapSignatureWithId;
+        params.set_global_version(&version)?;
+        let config = BlockchainConfig {
+            address: params.get::<ConfigParam0>()?.unwrap(),
+            params: params.clone(),
+        };
+        let parsed_config = ParsedConfig::parse(config, now)?;
+        let elector_hash = params.get::<ConfigParam1>()?.unwrap();
+        let address = StdAddr::new(-1, elector_hash);
+        let wallet = StdAddr::new(-1, HashBytes([0xaa; 32]));
+        let mut credits = Dict::<HashBytes, Tokens>::new();
+        credits.set(wallet.address, Tokens::new(5_000_000_000))?;
+        let mut data = CellBuilder::new();
+        data.store_bit_zero()?; // no current election
+        data.store_bit_one()?;
+        data.store_reference(credits.into_root().unwrap())?;
+        data.store_bit_zero()?; // no past election
+        data.store_small_uint(0, 4)?; // zero grams
+        data.store_u32(0)?;
+        data.store_u256(&HashBytes::ZERO)?;
+        let mut account = build_elector_account(&elector_hash, Tokens::new(500_000_000_000), None)?;
+        let AccountState::Active(init) = &mut account.state else {
+            unreachable!()
+        };
+        init.data = Some(data.build()?);
+        account.storage_stat.used = compute_storage_used(&account)?;
+        let state = ShardAccount {
+            account: Lazy::new(&OptionalAccount(Some(account)))?,
+            last_trans_hash: HashBytes::ZERO,
+            last_trans_lt: 0,
+        };
+        let (body, amount) = crate::cmd::elect::make_test_recover_message(&address);
+        let message = OwnedMessage {
+            info: MsgInfo::Int(IntMsgInfo {
+                src: wallet.clone().into(),
+                dst: address.clone().into(),
+                value: Tokens::new(amount).into(),
+                bounce: true,
+                ..Default::default()
+            }),
+            init: None,
+            body: body.into(),
+            layout: None,
+        };
+        let exec_params = ExecutorParams {
+            block_unixtime: now,
+            vm_modifiers: tycho_vm::BehaviourModifiers {
+                signature_with_id: Some(-239),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let output = Executor::new(&exec_params, &parsed_config)
+            .begin_ordinary(&address, false, message, &state)?
+            .commit()?;
+        let updated = output.new_state.load_account()?.unwrap();
+        let AccountState::Active(init) = updated.state else {
+            panic!("elector is not active");
+        };
+        let data = init.data.unwrap();
+        let decoded = AbiValue::load_partial(
+            &crate::util::elector::data::PartialElectorData::abi_type(),
+            AbiVersion::V2_1,
+            &mut data.as_slice()?,
+        )?;
+        let decoded = crate::util::elector::data::PartialElectorData::from_abi(decoded)?;
+        assert!(!decoded.credits.contains_key(&wallet.address));
+        assert!(!output.transaction_meta.out_msgs.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_slasher_accepts_node_batch_with_signature_id() -> Result<()> {
+        use std::num::{NonZeroU8, NonZeroU32};
+        use std::time::Duration;
+
+        use tycho_executor::{Executor, ExecutorInspector, ExecutorParams, ParsedConfig};
+        use tycho_slasher::{BlocksBatch, EncodeBlocksBatchMessage, SlasherContract, StdSlasherContract};
+        use tycho_slasher_traits::ReceivedSignature;
+
+        let now = tycho_util::time::now_sec();
+        let master = ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
+        let validator = ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([1; 32]));
+        let slasher_hash = HashBytes([0x66; 32]);
+        let address = StdAddr::new(-1, slasher_hash);
+        let mut genesis = ZerostateConfig::default();
+        genesis.global_id = -239;
+        genesis.config_public_key = Some(master.public_key);
+        genesis.minter_public_key = Some(master.public_key);
+        genesis.validators = (1..=4)
+            .map(|n| ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([n; 32])))
+            .collect();
+        let mut version = genesis.params.get_global_version()?;
+        version.capabilities |= GlobalCapability::CapSignatureWithId;
+        genesis.params.set_global_version(&version)?;
+        let slasher_params = tycho_block_util::config::StdSlasherParams {
+            address: slasher_hash,
+            blocks_batch_size: NonZeroU8::new(1).unwrap(),
+        };
+        genesis.params.set_raw(666, CellBuilder::build_from(slasher_params)?)?;
+        let mut fundamental = genesis.params.get_fundamental_addresses()?;
+        fundamental.set(slasher_hash, ())?;
+        genesis.params.set::<ConfigParam31>(&fundamental)?;
+        genesis.prepare_config_params(now)?;
+        let config = BlockchainConfig {
+            address: genesis.params.get::<ConfigParam0>()?.unwrap(),
+            params: genesis.params,
+        };
+        let vset_hash = *config.params.get_raw_cell(34)?.unwrap().repr_hash();
+        let parsed_config = ParsedConfig::parse(config, now)?;
+
+        let mut data = CellBuilder::new();
+        data.store_u256(&HashBytes::ZERO)?;
+        data.store_u16(0)?;
+        data.store_bit_zero()?;
+        let mut account = Account {
+            address: address.clone().into(),
+            storage_stat: Default::default(),
+            last_trans_lt: 0,
+            balance: Tokens::new(500_000_000_000).into(),
+            state: AccountState::Active(StateInit {
+                split_depth: None,
+                special: Some(SpecialFlags { tick: true, tock: false }),
+                code: Some(Boc::decode(include_bytes!("../../../res/slasher_code.boc"))?),
+                data: Some(data.build()?),
+                libraries: Dict::new(),
+            }),
+        };
+        account.storage_stat.used = compute_storage_used(&account)?;
+        let state = ShardAccount {
+            account: Lazy::new(&OptionalAccount(Some(account)))?,
+            last_trans_hash: HashBytes::ZERO,
+            last_trans_lt: 0,
+        };
+        let params = ExecutorParams {
+            block_unixtime: now,
+            prev_mc_block_id: Some(BlockId {
+                shard: ShardIdent::MASTERCHAIN,
+                seqno: 1,
+                ..Default::default()
+            }),
+            vm_modifiers: tycho_vm::BehaviourModifiers {
+                signature_with_id: Some(-239),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tick = Executor::new(&params, &parsed_config)
+            .begin_tick_tock(&address, TickTock::Tick, &state)?
+            .commit()?;
+        let mut batch = BlocksBatch::new(1, NonZeroU32::new(1).unwrap(), &[0]);
+        assert!(batch.commit_signatures(1, &[ReceivedSignature(ReceivedSignature::VALID_SIGNATURE_BIT)]));
+        let context = SignatureContext {
+            global_id: -239,
+            capabilities: version.capabilities,
+        };
+        let signer = StdSlasherContract;
+        for (signature_context, accepted) in [(SignatureContext::empty(), false), (context, true)] {
+            let signed = signer.encode_blocks_batch_message(&EncodeBlocksBatchMessage {
+                address: &address,
+                session_id: (0, 0).into(),
+                batch: &batch,
+                vset_hash: &vset_hash,
+                validator_idx: 0,
+                signature_context,
+                keypair: &validator,
+                ttl: Duration::from_secs(60),
+            })?;
+            let mut inspector = ExecutorInspector::default();
+            let result = Executor::new(&params, &parsed_config).begin_ordinary_ext(
+                &address,
+                true,
+                signed.message,
+                &tick.new_state,
+                Some(&mut inspector),
+            );
+            if accepted {
+                let output = result?.commit()?;
+                let updated = output.new_state.load_account()?.unwrap();
+                let AccountState::Active(init) = updated.state else {
+                    panic!("slasher is not active");
+                };
+                let data = init.data.unwrap();
+                let mut data = data.as_slice()?;
+                assert_eq!(data.load_u256()?, vset_hash);
+                assert_eq!(data.load_u16()?, 4);
+            } else {
+                assert!(result.is_err());
+                assert_eq!(inspector.exit_code, Some(40));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn generated_zerostate_runs_full_config_admission() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let input = temp.path().join("config.json");

@@ -4172,6 +4172,7 @@ dependencies = [
  "tycho-control",
  "tycho-core",
  "tycho-crypto",
+ "tycho-executor",
  "tycho-network",
  "tycho-rpc",
  "tycho-slasher",

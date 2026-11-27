@@ -697,6 +697,7 @@ impl CmdVote {
                 validator_idx,
                 &self.hash,
                 &vset_id,
+                proposal.instance_id,
                 &node_keys,
                 res.signature_context,
             );
@@ -812,6 +813,40 @@ impl ElectionsContext<'_> {
             payload,
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn make_test_stake_message(
+    elector_addr: &StdAddr,
+    wallet: &StdAddr,
+    node_keys: &ed25519::KeyPair,
+    election_id: u32,
+    stake: u128,
+    signature_context: SignatureContext,
+) -> (Cell, u128) {
+    let message = ElectionsContext::make_elector_message(ElectorMessage {
+        elector_addr,
+        wallet,
+        node_keys,
+        election_id,
+        stake,
+        stake_factor: 0x1_0000,
+        price_factor: 1,
+        signature_context,
+    });
+    let Amount::Exact(amount) = message.amount else {
+        unreachable!()
+    };
+    (message.payload, amount)
+}
+
+#[cfg(test)]
+pub(crate) fn make_test_recover_message(elector_addr: &StdAddr) -> (Cell, u128) {
+    let message = ElectionsContext::make_recover_msg(elector_addr, 1);
+    let Amount::Exact(amount) = message.amount else {
+        unreachable!()
+    };
+    (message.payload, amount)
 }
 
 struct SimpleValidatorParams {
