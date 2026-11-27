@@ -94,6 +94,17 @@ impl PeerQueue {
     pub fn remove(&mut self, peer_id: &PeerId) -> Option<PeerStatus> {
         self.0.remove(peer_id).map(|Reverse(status)| status)
     }
+
+    pub fn cancel_in_flight(&mut self) {
+        let peers = self
+            .0
+            .iter()
+            .filter_map(|(peer, Reverse(status))| status.is_in_flight.then_some(*peer))
+            .collect::<Vec<_>>();
+        for peer in peers {
+            let _ = self.update(&peer, |status| status.is_in_flight = false);
+        }
+    }
 }
 
 #[cfg(test)]

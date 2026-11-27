@@ -46,6 +46,11 @@ impl Limiter {
     fn lock(&self) -> MutexGuard<'_, RawMutex, LimiterInner> {
         self.0.lock()
     }
+
+    #[cfg(test)]
+    pub fn available_for_test(&self) -> u16 {
+        self.lock().permits
+    }
 }
 
 impl LimiterInner {
