@@ -517,6 +517,9 @@ fun ElectionResult.compute(
             frozen.uDictSetBuilder(256, pubkey, beginCell().storeAny(frozenStakeDescr));
         }
 
+        // Restore the part excluded by maxStake before returning unused funds.
+        stake += participant.stake - min(participant.stake, stakeConfig.maxStake);
+
         // Return unused part of stake to the source address.
         if (stake != 0) {
             creditTo(mutate credits, addr, stake);

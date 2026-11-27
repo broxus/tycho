@@ -116,6 +116,33 @@ describe("Elector", () => {
     expect(data).not.toBeNull();
   });
 
+  it("credits every coin above the configured maximum stake", async () => {
+    const validators = [0, 1, 2].map((i) =>
+      ValidatorAccount.makeStub(address(`-1:${`e${i}`.repeat(32)}`))
+    );
+    const stakes = [toNano(150000), toNano(10000), toNano(10000)];
+    blockchain.now = time(timings.electedFor - timings.electionsBeginBefore + 1);
+    const electionId = await startElection({ blockchain, elector });
+    for (let i = 0; i < validators.length; i++) {
+      await elector.receiveMessage(
+        validators[i].createStakeMessage(ELECTOR_ADDR, {
+          stake: stakes[i], stakeAt: electionId, crypto,
+        })
+      );
+    }
+    blockchain.now = time(timings.electedFor - timings.electionsEndBefore + 1);
+    await finishElection({ blockchain, elector, electionId });
+
+    const state = await getters(blockchain, elector).getData();
+    assert(state);
+    const frozen = state.pastElections.get(electionId)?.frozenDict.get(
+      bufferToBigInt(validators[0].keyPair.publicKey)
+    );
+    assert(frozen);
+    expect(state.credits.get(bufferToBigInt(validators[0].address.hash)))
+      .toBe(stakes[0] - frozen.stake);
+  });
+
   it("should run full election cycle", async () => {
     const validators = Array(4)
       .fill(null)
