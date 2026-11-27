@@ -632,7 +632,7 @@ fn make_default_params() -> Result<BlockchainConfigParams> {
 
     // Param 9
     params.set_mandatory_params(&[
-        0, 1, 9, 10, 12, 14, 15, 16, 17, 18, 20, 21, 22, 23, 24, 25, 28, 34,
+        0, 1, 9, 10, 11, 12, 14, 15, 16, 17, 18, 20, 21, 22, 23, 24, 25, 28, 34,
     ])?;
 
     // Param 10
@@ -1798,6 +1798,14 @@ mod tests {
     #[test]
     fn genesis_rejects_elector_gas_envelope_overrun() {
         let mut config = ZerostateConfig::default();
+        assert!(config
+            .params
+            .get::<ConfigParam9>()
+            .unwrap()
+            .unwrap()
+            .get(11)
+            .unwrap()
+            .is_some());
         assert!(config
             .params
             .get_global_version()
