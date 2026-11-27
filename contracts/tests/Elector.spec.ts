@@ -40,6 +40,7 @@ import {
   VsetTimings,
   simpleInternal,
 } from "../wrappers/util";
+import { storeConfigData } from "../wrappers/Config";
 
 const ELECTOR_ADDR = address(
   "-1:3333333333333333333333333333333333333333333333333333333333333333"
@@ -197,6 +198,58 @@ describe("Elector", () => {
     for (const validator of validators) {
       expect(state.credits.get(bufferToBigInt(validator.address.hash)))
         .toBe(stake);
+    }
+  });
+
+  it("recovers only once from a real config rejection bounce", async () => {
+    const invalid = new ConfigParams(blockchain.config);
+    invalid.setVsetSize({ maxValidators: 1000, maxMainValidators: 0, minValidators: 3 });
+    blockchain.setConfig(invalid.toCell());
+    await blockchain.setShardAccount(CONFIG_ADDR, createShardAccount({
+      address: CONFIG_ADDR, balance: toNano(500), code: await compile("Config"),
+      data: beginCell().store(storeConfigData({
+        configRoot: Dictionary.loadDirect(Dictionary.Keys.Int(32),
+          Dictionary.Values.Cell(), invalid.toCell()),
+        seqno: 0, publicKey: 1n, proposals: Dictionary.empty(),
+      })).endCell(), workchain: -1,
+    }));
+    const configContract = await blockchain.getContract(CONFIG_ADDR);
+    const validators = [0, 1, 2].map((i) =>
+      ValidatorAccount.makeStub(address(`-1:${`e${i}`.repeat(32)}`))
+    );
+    const stake = toNano(10000);
+    blockchain.now = time(timings.electedFor - timings.electionsBeginBefore + 1);
+    const electionId = await startElection({ blockchain, elector });
+    await sendStakes({ blockchain, elector, stake, validators,
+      electionId, count: 3, crypto });
+    blockchain.now = time(timings.electedFor - timings.electionsEndBefore + 1);
+    const request = await elector.runTickTock("tick");
+    const configTx = await configContract.receiveMessage(request.outMessages.get(0)!);
+    expect(configTx.description.type).toBe("generic");
+    expect(configTx.outMessages.size).toBe(1);
+    const bounced = configTx.outMessages.get(0)!;
+    expect(bounced.info.type).toBe("internal");
+    if (bounced.info.type === "internal") expect(bounced.info.bounced).toBe(true);
+
+    const outsider = address(`-1:${"aa".repeat(32)}`);
+    await elector.receiveMessage(simpleInternal({
+      src: outsider, dest: ELECTOR_ADDR, bounced: true,
+      value: toNano(1), body: bounced.body,
+    }));
+    expect((await getters(blockchain, elector).getData())?.currentElection?.finished).toBe(true);
+    await elector.receiveMessage(bounced);
+    const recovered = await getters(blockchain, elector).getData();
+    assert(recovered);
+    expect(recovered.currentElection).toBeNull();
+    expect(recovered.pastElections.has(electionId)).toBe(false);
+    for (const validator of validators) {
+      expect(recovered.credits.get(bufferToBigInt(validator.address.hash))).toBe(stake);
+    }
+    await elector.receiveMessage(bounced);
+    const repeated = await getters(blockchain, elector).getData();
+    expect(repeated?.credits.size).toBe(3);
+    for (const validator of validators) {
+      expect(repeated?.credits.get(bufferToBigInt(validator.address.hash))).toBe(stake);
     }
   });
 
