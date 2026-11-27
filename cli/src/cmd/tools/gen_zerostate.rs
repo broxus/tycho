@@ -1,4 +1,4 @@
-use std::collections::hash_map;
+use std::collections::{BTreeMap, hash_map};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -98,6 +98,18 @@ fn generate_zerostate(
         .add_required_accounts()
         .context("failed to add required accounts")?;
 
+    let deployed_code_roots = config
+        .accounts
+        .iter()
+        .filter_map(|(address, optional)| match &optional.0 {
+            Some(Account { state: AccountState::Active(init), .. }) => init
+                .code
+                .as_ref()
+                .map(|code| (address.to_string(), *code.repr_hash())),
+            _ => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+
     let state = config
         .build_masterchain_state(now)
         .context("failed to build masterchain zerostate")?;
@@ -125,6 +137,7 @@ fn generate_zerostate(
         "genesis_supply": capacity.genesis_supply.to_string(),
         "min_stake": capacity.min_stake.to_string(),
         "max_election_participants": capacity.max_participants,
+        "deployed_code_roots": deployed_code_roots,
     });
 
     print_json(hashes)
@@ -659,9 +672,6 @@ fn make_default_params() -> Result<BlockchainConfigParams> {
     // Param 1
     params.set_elector_address(&HashBytes([0x33; 32]))?;
 
-    // Param 2
-    params.set_minter_address(&HashBytes([0x00; 32]))?;
-
     // Param 8
     params.set_global_version(&GlobalVersion {
         version: 100,
@@ -943,7 +953,7 @@ fn make_default_params() -> Result<BlockchainConfigParams> {
     })?;
 
     // Param 31
-    params.set_fundamental_addresses(&[HashBytes([0x00; 32]), HashBytes([0x33; 32])])?;
+    params.set_fundamental_addresses(&[HashBytes([0x33; 32])])?;
     // Param 43
     params.set_size_limits(&SizeLimitsConfig {
         max_msg_bits: 1 << 21,
@@ -1106,6 +1116,8 @@ fn build_minter_account(pubkey: &ed25519::PublicKey, address: &HashBytes) -> Res
 
     match &mut account.state {
         AccountState::Active(state_init) => {
+            let code = state_init.code.as_ref().context("legacy minter code is missing")?;
+            eprintln!("notice: deploying legacy minter_state.boc (code root {})", code.repr_hash());
             // Append everything except the pubkey
             let mut data = CellBuilder::new();
             data.store_u32(0)?;
@@ -1138,6 +1150,7 @@ mod tests {
         genesis.global_id = -239;
         genesis.config_public_key = Some(master.public_key);
         genesis.minter_public_key = Some(master.public_key);
+        genesis.params.set_minter_address(&HashBytes([0; 32]))?;
         genesis.validators = (1..=4)
             .map(|n| ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([n; 32])))
             .collect();
@@ -1284,6 +1297,7 @@ mod tests {
         genesis.global_id = -239;
         genesis.config_public_key = Some(master.public_key);
         genesis.minter_public_key = Some(master.public_key);
+        genesis.params.set_minter_address(&HashBytes([0; 32]))?;
         genesis.validators = (1..=4)
             .map(|n| ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([n; 32])))
             .collect();
@@ -1460,6 +1474,7 @@ mod tests {
         genesis.global_id = -239;
         genesis.config_public_key = Some(master.public_key);
         genesis.minter_public_key = Some(master.public_key);
+        genesis.params.set_minter_address(&HashBytes([0; 32]))?;
         genesis.validators = (1..=4)
             .map(|n| ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([n; 32])))
             .collect();
@@ -1709,6 +1724,7 @@ mod tests {
         genesis.global_id = -239;
         genesis.config_public_key = Some(master.public_key);
         genesis.minter_public_key = Some(master.public_key);
+        genesis.params.set_minter_address(&HashBytes([0; 32]))?;
         genesis.validators = (1..=4)
             .map(|n| ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([n; 32])))
             .collect();
@@ -1824,7 +1840,6 @@ mod tests {
             .map(|n| ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([n; 32])))
             .collect();
         config.config_public_key = Some(config.validators[0]);
-        config.minter_public_key = config.config_public_key;
 
         let mut invalid_divisor = config.params.get_collation_config()?;
         invalid_divisor.wu_used_to_import_next_anchor = 0;
@@ -1837,7 +1852,6 @@ mod tests {
         let mut valid = ZerostateConfig::default();
         valid.validators = config.validators;
         valid.config_public_key = config.config_public_key;
-        valid.minter_public_key = config.minter_public_key;
         valid.params.set_raw(666, Cell::default())?;
         std::fs::write(&input, serde_json::to_vec(&valid)?)?;
         let error = generate_zerostate(&input, &output, 1, false).unwrap_err();
@@ -2042,6 +2056,28 @@ mod tests {
     }
 
     #[test]
+    fn default_template_generates_without_a_legacy_minter() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("genesis.json");
+        let output = temp.path().join("zerostate.boc");
+        write_default_config(&input, false)?;
+        let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&input)?)?;
+        let validators = (1..=3)
+            .map(|n| ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([n; 32])))
+            .collect::<Vec<_>>();
+        value["global_id"] = serde_json::json!(-239);
+        value["config_public_key"] = serde_json::to_value(validators[0])?;
+        value["validators"] = serde_json::to_value(validators)?;
+        let config: ZerostateConfig = serde_json::from_value(value.clone())?;
+        assert!(config.params.get::<ConfigParam2>()?.is_none());
+        assert!(config.minter_public_key.is_none());
+        std::fs::write(&input, serde_json::to_vec(&value)?)?;
+        generate_zerostate(&input, &output, 1_700_000_000, false)?;
+        assert!(output.exists());
+        Ok(())
+    }
+
+    #[test]
     fn zerostate_generation_rejects_zero_or_missing_global_id() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let input = temp.path().join("config.json");
@@ -2068,6 +2104,7 @@ mod tests {
         let mut config = ZerostateConfig::default();
         config.config_public_key = Some(public_key);
         config.minter_public_key = Some(public_key);
+        config.params.set_minter_address(&HashBytes([0; 32])).unwrap();
         config.validators = vec![public_key];
         config.prepare_config_params(NOW).unwrap();
         config.add_required_accounts().unwrap();
@@ -2163,6 +2200,7 @@ mod tests {
         let mut config = ZerostateConfig::default();
         config.config_public_key = Some(key);
         config.validators = vec![key];
+        config.params.set_minter_address(&HashBytes([0; 32])).unwrap();
         config.prepare_config_params(D03_NOW).unwrap();
 
         // A custom minter with no libraries isolates the registry fixture. This
@@ -2330,6 +2368,7 @@ mod tests {
         let mut config = ZerostateConfig::default();
         config.config_public_key = Some(key);
         config.minter_public_key = Some(key);
+        config.params.set_minter_address(&HashBytes([0; 32])).unwrap();
         config.validators = vec![key];
         config.prepare_config_params(D03_NOW).unwrap();
         config.add_required_accounts().unwrap();
@@ -2530,6 +2569,7 @@ mod launch_flow_test {
         genesis.global_id = -239;
         genesis.config_public_key = Some(master.public_key);
         genesis.minter_public_key = Some(master.public_key);
+        genesis.params.set_minter_address(&HashBytes([0; 32]))?;
         genesis.validators = validators[..4].iter().map(|v| v.public_key).collect();
         genesis.prepare_config_params(NOW)?;
         genesis.add_required_accounts()?;
