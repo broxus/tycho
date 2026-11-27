@@ -5,7 +5,10 @@ use tycho_types::cell::CellBuilder;
 use tycho_types::crc::crc_16;
 use tycho_types::models::{Account, AccountState, BlockchainConfig, StdAddr};
 use tycho_types::prelude::{Cell, HashBytes};
-use tycho_vm::{GasParams, OwnedCellSlice, RcStackValue, SafeRc, SmcInfoBase, VmStateBuilder};
+use tycho_vm::{
+    BehaviourModifiers, GasParams, OwnedCellSlice, RcStackValue, SafeRc, SmcInfoBase,
+    VmStateBuilder,
+};
 
 pub trait AsGetterMethodId {
     fn as_getter_method_id(&self) -> u32;
@@ -100,6 +103,10 @@ impl ExecutionContext<'_> {
             .with_stack(args)
             .with_smc_info(smc)
             .with_gas(GasParams::getter())
+            .with_modifiers(BehaviourModifiers {
+                strict_ed25519_keys: true,
+                ..Default::default()
+            })
             .build();
 
         let exit_code = !vm_state.run();
