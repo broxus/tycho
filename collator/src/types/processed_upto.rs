@@ -414,22 +414,53 @@ pub fn build_all_shards_processed_to_by_partitions(
     res
 }
 
+/// Computes a source frontier that is covered by every authenticated top and
+/// every queue partition present in those tops.
+///
+/// An absent source or partition contribution means that the corresponding
+/// top cannot attest any progress for it, so it contributes the default
+/// frontier instead of being omitted from the minimum.
 pub fn find_min_processed_to_by_shards(
     all_shards_processed_to_by_partitions: &FastHashMap<
         ShardIdent,
         (bool, ProcessedToByPartitions),
     >,
 ) -> ProcessedTo {
+    let expected_partitions = all_shards_processed_to_by_partitions
+        .values()
+        .flat_map(|(_, processed_to_by_partitions)| processed_to_by_partitions.keys().copied())
+        .collect::<FastHashSet<_>>();
+
+    let mut expected_sources = all_shards_processed_to_by_partitions
+        .keys()
+        .copied()
+        .collect::<FastHashSet<_>>();
+    for (_, processed_to_by_partitions) in all_shards_processed_to_by_partitions.values() {
+        for processed_to in processed_to_by_partitions.values() {
+            expected_sources.extend(processed_to.keys().copied());
+        }
+    }
+
     let mut result = ProcessedTo::default();
 
-    for (_, shard_processed_to_by_partitions) in all_shards_processed_to_by_partitions.values() {
-        for partition_processed_to in shard_processed_to_by_partitions.values() {
-            for (&shard_id, &to_key) in partition_processed_to {
-                result
-                    .entry(shard_id)
-                    .and_modify(|min| *min = std::cmp::min(*min, to_key))
-                    .or_insert(to_key);
+    for source in expected_sources {
+        let mut min_processed_to = None;
+        for (_, processed_to_by_partitions) in all_shards_processed_to_by_partitions.values() {
+            for partition in &expected_partitions {
+                let processed_to = processed_to_by_partitions
+                    .get(partition)
+                    .and_then(|processed_to| processed_to.get(&source))
+                    .copied()
+                    .unwrap_or_default();
+                min_processed_to = Some(
+                    min_processed_to
+                        .map_or(processed_to, |current| std::cmp::min(current, processed_to)),
+                );
             }
+        }
+
+        if let Some(min_processed_to) = min_processed_to {
+            result.insert(source, min_processed_to);
         }
     }
 

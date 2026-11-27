@@ -1945,6 +1945,15 @@ async fn test_should_not_sync_without_applied_range_after_known_sync() {
 
 #[tokio::test]
 async fn test_queue_restore_on_sync() {
+    run_queue_restore_on_sync(false).await;
+}
+
+#[tokio::test]
+async fn test_queue_restore_requires_all_relevant_top_frontiers() {
+    run_queue_restore_on_sync(true).await;
+}
+
+async fn run_queue_restore_on_sync(omit_shard_master_frontier: bool) {
     try_init_test_tracing(tracing_subscriber::filter::LevelFilter::TRACE);
 
     //---------
@@ -2257,6 +2266,12 @@ async fn test_queue_restore_on_sync() {
         .processed_to_stuff
         .set_processed_to(shard, test_adapter.last_mc_blocks.get(&1).unwrap());
 
+    if omit_shard_master_frontier {
+        test_adapter
+            .processed_to_stuff
+            .remove_sc_processed_to(ShardIdent::MASTERCHAIN);
+    }
+
     let next_mc_block_id = BlockId {
         seqno: last_mc_block_stuff.data.id().seqno + 1,
         ..Default::default()
@@ -2276,6 +2291,12 @@ async fn test_queue_restore_on_sync() {
     } = test_adapter
         .store_as_received(&next_mc_block_id, generated_block_info)
         .await;
+
+    if omit_shard_master_frontier {
+        test_adapter
+            .processed_to_stuff
+            .set_processed_to(shard, test_adapter.last_mc_blocks.get(&1).unwrap());
+    }
 
     // master processed to shard block 04, and master block 02
     test_adapter.processed_to_stuff.set_processed_to(
@@ -2334,6 +2355,12 @@ async fn test_queue_restore_on_sync() {
         .processed_to_stuff
         .set_processed_to(shard, test_adapter.last_mc_blocks.get(&2).unwrap());
 
+    if omit_shard_master_frontier {
+        test_adapter
+            .processed_to_stuff
+            .remove_sc_processed_to(ShardIdent::MASTERCHAIN);
+    }
+
     // receive shard block 05
     let generated_block_info = test_adapter.gen_shard_block(
         shard,
@@ -2353,6 +2380,12 @@ async fn test_queue_restore_on_sync() {
     } = test_adapter
         .store_as_received(&next_mc_block_id, generated_block_info)
         .await;
+
+    if omit_shard_master_frontier {
+        test_adapter
+            .processed_to_stuff
+            .set_processed_to(shard, test_adapter.last_mc_blocks.get(&2).unwrap());
+    }
 
     // master processed to shard block 05, and master block 03
     test_adapter.processed_to_stuff.set_processed_to(
@@ -2391,6 +2424,12 @@ async fn test_queue_restore_on_sync() {
         .processed_to_stuff
         .set_processed_to(shard, test_adapter.last_mc_blocks.get(&4).unwrap());
 
+    if omit_shard_master_frontier {
+        test_adapter
+            .processed_to_stuff
+            .remove_sc_processed_to(ShardIdent::MASTERCHAIN);
+    }
+
     // receive shard block 06
     let generated_block_info = test_adapter.gen_shard_block(
         shard,
@@ -2410,6 +2449,12 @@ async fn test_queue_restore_on_sync() {
     } = test_adapter
         .store_as_received(&next_mc_block_id, generated_block_info)
         .await;
+
+    if omit_shard_master_frontier {
+        test_adapter
+            .processed_to_stuff
+            .set_processed_to(shard, test_adapter.last_mc_blocks.get(&4).unwrap());
+    }
 
     // master processed to shard block 05, and master block 03
     test_adapter.processed_to_stuff.set_processed_to(
@@ -2467,6 +2512,27 @@ async fn test_queue_restore_on_sync() {
         "all_shards_processed_to_by_partitions: {:?}",
         all_shards_processed_to_by_partitions,
     );
+    if omit_shard_master_frontier {
+        let (_, shard_frontiers) = all_shards_processed_to_by_partitions
+            .get(&shard)
+            .expect("authenticated destination top must be present");
+        assert!(
+            shard_frontiers
+                .values()
+                .all(|partition| !partition.contains_key(&ShardIdent::MASTERCHAIN)),
+            "negative control requires every destination-top partition to omit the masterchain source"
+        );
+
+        let (_, master_frontiers) = all_shards_processed_to_by_partitions
+            .get(&ShardIdent::MASTERCHAIN)
+            .expect("authenticated master top must be present");
+        assert!(
+            master_frontiers
+                .values()
+                .all(|partition| partition.contains_key(&ShardIdent::MASTERCHAIN)),
+            "master top must contribute the higher present-only frontier"
+        );
+    }
     let min_processed_to_by_shards =
         find_min_processed_to_by_shards(&all_shards_processed_to_by_partitions);
     tracing::trace!(
@@ -2528,11 +2594,20 @@ async fn test_queue_restore_on_sync() {
             .applied_diffs_ids
             .contains(test_adapter.last_sc_blocks.get(&6).unwrap().id())
     );
-    assert!(
-        !queue_restore_res
-            .applied_diffs_ids
-            .contains(test_adapter.last_mc_blocks.get(&3).unwrap().id())
-    );
+    if omit_shard_master_frontier {
+        assert!(
+            queue_restore_res
+                .applied_diffs_ids
+                .contains(test_adapter.last_mc_blocks.get(&3).unwrap().id()),
+            "a masterchain diff cannot be skipped while an authenticated destination top lacks the masterchain processed_upto contribution"
+        );
+    } else {
+        assert!(
+            !queue_restore_res
+                .applied_diffs_ids
+                .contains(test_adapter.last_mc_blocks.get(&3).unwrap().id())
+        );
+    }
     assert!(
         queue_restore_res
             .applied_diffs_ids
@@ -4097,6 +4172,12 @@ impl TestProcessedToStuff {
             for partition_processed_to in self.sc_processed_to_info.values_mut() {
                 partition_processed_to.insert(block_stuff.id().shard, value);
             }
+        }
+    }
+
+    fn remove_sc_processed_to(&mut self, source: ShardIdent) {
+        for partition_processed_to in self.sc_processed_to_info.values_mut() {
+            partition_processed_to.remove(&source);
         }
     }
 

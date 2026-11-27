@@ -206,6 +206,66 @@ fn test_calculate_min_processed_to_shard() {
 }
 
 #[test]
+fn min_processed_to_requires_every_top_and_partition() {
+    use crate::types::processed_upto::find_min_processed_to_by_shards;
+
+    let master = ShardIdent::MASTERCHAIN;
+    let shard = ShardIdent::new_full(0);
+    let mut all_tops = FastHashMap::from_iter([
+        (
+            master,
+            (
+                true,
+                FastHashMap::from_iter([
+                    (
+                        QueuePartitionIdx(0),
+                        [(master, QueueKey::max_for_lt(50))].into_iter().collect(),
+                    ),
+                    (
+                        QueuePartitionIdx(1),
+                        [(master, QueueKey::max_for_lt(50))].into_iter().collect(),
+                    ),
+                ]),
+            ),
+        ),
+        (
+            shard,
+            (
+                false,
+                FastHashMap::from_iter([
+                    (
+                        QueuePartitionIdx(0),
+                        [(shard, QueueKey::max_for_lt(20))].into_iter().collect(),
+                    ),
+                    (
+                        QueuePartitionIdx(1),
+                        [(shard, QueueKey::max_for_lt(20))].into_iter().collect(),
+                    ),
+                ]),
+            ),
+        ),
+    ]);
+
+    let missing_source = find_min_processed_to_by_shards(&all_tops);
+    assert_eq!(missing_source[&master], QueueKey::default());
+
+    let (_, shard_partitions) = all_tops.get_mut(&shard).unwrap();
+    for partition in shard_partitions.values_mut() {
+        partition.insert(master, QueueKey::max_for_lt(60));
+    }
+    let complete = find_min_processed_to_by_shards(&all_tops);
+    assert_eq!(complete[&master], QueueKey::max_for_lt(50));
+
+    all_tops
+        .get_mut(&shard)
+        .unwrap()
+        .1
+        .remove(&QueuePartitionIdx(1));
+    let missing_partition = find_min_processed_to_by_shards(&all_tops);
+    assert_eq!(missing_partition[&master], QueueKey::default());
+}
+
+#[test]
 fn test_unified_min_processed_to_calculation() {
     use crate::types::ShardDescriptionShort;
     use crate::types::processed_upto::{
@@ -223,6 +283,10 @@ fn test_unified_min_processed_to_calculation() {
         let mut map = ProcessedToByPartitions::default();
         map.insert(
             QueuePartitionIdx(0),
+            [(shard_id, QueueKey::max_for_lt(5))].into_iter().collect(),
+        );
+        map.insert(
+            QueuePartitionIdx(1),
             [(shard_id, QueueKey::max_for_lt(5))].into_iter().collect(),
         );
         map
@@ -291,6 +355,10 @@ fn test_unified_min_processed_to_calculation_shard() {
             QueuePartitionIdx(0),
             [(shard_id, QueueKey::max_for_lt(11))].into_iter().collect(),
         );
+        map.insert(
+            QueuePartitionIdx(1),
+            [(shard_id, QueueKey::max_for_lt(11))].into_iter().collect(),
+        );
         map
     };
 
@@ -298,6 +366,10 @@ fn test_unified_min_processed_to_calculation_shard() {
         let mut map = ProcessedToByPartitions::default();
         map.insert(
             QueuePartitionIdx(0),
+            [(shard_id, QueueKey::max_for_lt(9))].into_iter().collect(),
+        );
+        map.insert(
+            QueuePartitionIdx(1),
             [(shard_id, QueueKey::max_for_lt(9))].into_iter().collect(),
         );
         map
