@@ -166,6 +166,8 @@ fn deserialize_strict_validator_keys<'de, D: serde::Deserializer<'de>>(
 
 impl ZerostateConfig {
     fn prepare_config_params(&mut self, now: u32) -> Result<()> {
+        check_elector_gas_envelope(&self.params)?;
+
         let Some(config_address) = self.params.get::<ConfigParam0>()? else {
             anyhow::bail!("config address is not set (param 0)");
         };
@@ -542,6 +544,40 @@ impl ZerostateConfig {
     }
 }
 
+/// Conservative upper envelope for a full Tolk elector tick with twice as
+/// many participants as validators. Measured with distinct stakes, factors,
+/// and dispersed public keys; the extra constant covers the fit residual.
+fn election_gas_upper_bound(max_validators: u16) -> u64 {
+    let n = u64::from(max_validators);
+    let participants = 2 * n;
+    let log2_ceil = if participants <= 1 {
+        0
+    } else {
+        u64::from(u64::BITS - (participants - 1).leading_zeros())
+    };
+    150 * n * n + 1_000 * n + 2_000 * participants * log2_ceil + 1_500_000
+}
+
+fn check_elector_gas_envelope(params: &BlockchainConfigParams) -> Result<()> {
+    // 400 is the largest measured point that fits half the 100M genesis tick
+    // limit at two participants per validator; 500 already exceeds it.
+    const MEASURED_MAX_VALIDATORS: u16 = 400;
+
+    let requested = params.get_validator_count_params()?.max_validators;
+    let special_gas_limit = params.get_gas_prices(true)?.special_gas_limit;
+    let supported = (1..=MEASURED_MAX_VALIDATORS)
+        .take_while(|&n| election_gas_upper_bound(n) <= special_gas_limit / 2)
+        .last()
+        .unwrap_or(0);
+    anyhow::ensure!(
+        requested <= supported,
+        "max_validators={requested} exceeds the measured Tolk elector gas envelope: \
+         at special_gas_limit={special_gas_limit}, at most {supported} validators are supported \
+         with 2x participants and a 2x gas margin"
+    );
+    Ok(())
+}
+
 impl Default for ZerostateConfig {
     fn default() -> Self {
         Self {
@@ -662,7 +698,7 @@ fn make_default_params() -> Result<BlockchainConfigParams> {
 
     // Param 16
     params.set_validator_count_params(&ValidatorCountParams {
-        max_validators: 1000,
+        max_validators: 400,
         max_main_validators: 100,
         min_validators: 13,
     })?;
@@ -1756,6 +1792,50 @@ mod tests {
         assert!(format!("{error:#}").contains("config param 666"), "{error:#}");
         assert!(!output.exists());
         Ok(())
+    }
+
+    #[test]
+    fn genesis_rejects_elector_gas_envelope_overrun() {
+        let mut config = ZerostateConfig::default();
+        assert_eq!(
+            config
+                .params
+                .get_validator_count_params()
+                .unwrap()
+                .max_validators,
+            400
+        );
+        assert_eq!(
+            config
+                .params
+                .get_gas_prices(true)
+                .unwrap()
+                .special_gas_limit,
+            100_000_000
+        );
+        assert!(check_elector_gas_envelope(&config.params).is_ok());
+
+        let mut counts = config.params.get_validator_count_params().unwrap();
+        counts.max_validators = 500;
+        config.params.set_validator_count_params(&counts).unwrap();
+        let error = config
+            .prepare_config_params(1_700_000_000)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("max_validators=500"), "{error}");
+        assert!(error.contains("at most 400 validators"), "{error}");
+
+        counts.max_validators = 400;
+        config.params.set_validator_count_params(&counts).unwrap();
+        let mut gas = config.params.get_gas_prices(true).unwrap();
+        gas.special_gas_limit = 80_000_000;
+        config.params.set_gas_prices(true, &gas).unwrap();
+        let error = config
+            .prepare_config_params(1_700_000_000)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("special_gas_limit=80000000"), "{error}");
+        assert!(error.contains("at most "), "{error}");
     }
 
     fn account_code_hash(account: Account) -> HashBytes {
