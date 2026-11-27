@@ -15,7 +15,7 @@ use tarpc::server::Channel;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tycho_block_util::config::build_elections_data_to_sign;
-use tycho_block_util::state::RefMcStateHandle;
+use tycho_block_util::state::{RefMcStateHandle, ShardStateStuff};
 use tycho_core::block_strider::{StateSubscriber, StateSubscriberContext};
 use tycho_core::blockchain_rpc::BlockchainRpcClient;
 use tycho_core::storage::{ArchiveId, BlockHandle, BlockStorage, CoreStorage, ManualGcTrigger};
@@ -25,7 +25,7 @@ use tycho_network::{
 };
 use tycho_types::cell::Lazy;
 use tycho_types::models::{
-    AccountState, DepthBalanceInfo, Message, OptionalAccount, ShardAccount, ShardIdent,
+    AccountState, BlockId, DepthBalanceInfo, Message, OptionalAccount, ShardAccount, ShardIdent,
     SignatureContext, StdAddr,
 };
 use tycho_types::num::Tokens;
@@ -170,9 +170,9 @@ impl ControlServerBuilder {
             .memory_profiler
             .unwrap_or_else(|| Arc::new(StubMemoryProfiler));
 
-        let config_response = 'config: {
+        let (config_response, mc_accounts) = 'config: {
             let Some(mc_block_id) = storage.node_state().load_last_mc_block_id() else {
-                break 'config None;
+                break 'config (None, None);
             };
 
             let mc_state = storage
@@ -182,13 +182,27 @@ impl ControlServerBuilder {
                 .context("failed to load mc state for control server")?;
 
             let config = mc_state.config_params()?;
+            let mc_accounts = match CachedAccounts::from_state(&storage, &mc_block_id, &mc_state) {
+                Ok(cached) => Some(cached),
+                Err(e) => {
+                    tracing::warn!(
+                        block_id = %mc_block_id,
+                        error = ?e,
+                        "failed to initialize masterchain account cache"
+                    );
+                    None
+                }
+            };
 
-            Some(Arc::new(proto::BlockchainConfigResponse {
-                global_id: mc_state.as_ref().global_id,
-                mc_seqno: mc_state.block_id().seqno,
-                gen_utime: mc_state.as_ref().gen_utime,
-                config: BocRepr::encode_rayon(config)?.into(),
-            }))
+            (
+                Some(Arc::new(proto::BlockchainConfigResponse {
+                    global_id: mc_state.as_ref().global_id,
+                    mc_seqno: mc_state.block_id().seqno,
+                    gen_utime: mc_state.as_ref().gen_utime,
+                    config: BocRepr::encode_rayon(config)?.into(),
+                })),
+                mc_accounts,
+            )
         };
 
         let node_info = proto::NodeInfo {
@@ -219,7 +233,7 @@ impl ControlServerBuilder {
                 validator_keypair: self.validator_keypair,
                 dht_client: self.dht_client,
                 overlay_service: self.overlay_service,
-                mc_accounts: Default::default(),
+                mc_accounts: RwLock::new(mc_accounts),
                 sc_accounts: Default::default(),
                 mempool_service: self.mempool_service,
             }),
@@ -989,27 +1003,7 @@ struct Inner {
 impl Inner {
     fn handle_state_impl(&self, cx: &StateSubscriberContext) -> Result<()> {
         let block_id = cx.block.id();
-        let block_handle = self
-            .storage
-            .block_handle_storage()
-            .load_handle(block_id)
-            .context("block handle not found")?;
-
-        // Get a weak reference to the accounts dictionary root.
-        let accounts_dict_root = {
-            let accounts = cx.state.as_ref().load_accounts()?;
-            let (dict_root, _) = accounts.into_parts();
-            dict_root.into_root().as_ref().map(Cell::downgrade)
-        };
-
-        // Store a tracker handle to delay the GC.
-        let tracker_handle = cx.state.ref_mc_state_handle().clone();
-
-        let cached = CachedAccounts {
-            block_handle,
-            accounts_dict_root,
-            tracker_handle,
-        };
+        let cached = CachedAccounts::from_state(&self.storage, block_id, &cx.state)?;
 
         // Update the cache.
         if block_id.is_masterchain() {
@@ -1061,6 +1055,33 @@ struct CachedAccounts {
 }
 
 impl CachedAccounts {
+    fn from_state(
+        storage: &CoreStorage,
+        block_id: &BlockId,
+        state: &ShardStateStuff,
+    ) -> Result<Self> {
+        let block_handle = storage
+            .block_handle_storage()
+            .load_handle(block_id)
+            .context("block handle not found")?;
+
+        // Get a weak reference to the accounts dictionary root.
+        let accounts_dict_root = {
+            let accounts = state.as_ref().load_accounts()?;
+            let (dict_root, _) = accounts.into_parts();
+            dict_root.into_root().as_ref().map(Cell::downgrade)
+        };
+
+        // Store a tracker handle to delay the GC.
+        let tracker_handle = state.ref_mc_state_handle().clone();
+
+        Ok(Self {
+            block_handle,
+            accounts_dict_root,
+            tracker_handle,
+        })
+    }
+
     fn try_get(&self, addr: &HashBytes) -> Result<CacheItem> {
         let Some(dict_root) = &self.accounts_dict_root else {
             return Ok(CacheItem::NotFound);
