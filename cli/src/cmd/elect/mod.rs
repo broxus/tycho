@@ -684,15 +684,19 @@ impl CmdVote {
                 anyhow::bail!("no active proposal found with hash {}", self.hash);
             };
 
-            let validator_idx =
+            let (validator_idx, vset_id) =
                 proposal.resolve_validator_idx(&res.config.params, &node_keys.public_key)?;
-            anyhow::ensure!(!proposal.voters.contains(&validator_idx), "already voted");
+            anyhow::ensure!(
+                proposal.vset_id != vset_id || !proposal.voters.contains(&validator_idx),
+                "already voted"
+            );
 
             let query_id = tycho_util::time::now_millis();
             let payload = ConfigContract::create_vote_payload(
                 query_id,
                 validator_idx,
                 &self.hash,
+                &vset_id,
                 &node_keys,
                 res.signature_context,
             );

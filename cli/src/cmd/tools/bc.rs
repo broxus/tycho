@@ -796,7 +796,8 @@ impl CmdGenProposal {
 
         let is_critical = {
             let critical_params = blockchain_config.get_critical_params()?;
-            critical_params.get(index)?.is_some()
+            ConfigContract::is_special_critical_param(param)
+                || critical_params.get(index)?.is_some()
         };
 
         let proposal_config = {
@@ -937,7 +938,7 @@ impl CmdGenProposalVote {
             )?;
         }
 
-        let validator_idx =
+        let (validator_idx, vset_id) =
             proposal.resolve_validator_idx(&blockchain_config.params, &keypair.public_key)?;
 
         let query_id = self.query_id.unwrap_or_else(tycho_util::time::now_millis);
@@ -945,6 +946,7 @@ impl CmdGenProposalVote {
             query_id,
             validator_idx,
             &self.hash,
+            &vset_id,
             &keypair,
             signature_context,
         );
