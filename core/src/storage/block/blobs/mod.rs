@@ -247,9 +247,12 @@ impl BlobStorage {
             let mut batch = rocksdb::WriteBatch::default();
             let mut orphaned_flags_count = 0u32;
             let mut restored_flags_count = 0u32;
+            let mut orphaned_block_ids_count = 0u32;
 
             let raw = self.db.rocksdb().as_ref();
             let block_handles_cf = self.db.block_handles.cf();
+            let full_block_ids_cf = self.db.full_block_ids.cf();
+            let block_connections_cf = self.db.block_connections.cf();
             let mut iter = raw.raw_iterator_cf_opt(
                 &self.db.full_block_ids.cf(),
                 self.db.full_block_ids.new_read_config(),
@@ -261,11 +264,18 @@ impl BlobStorage {
                 let root_hash = *block_id.root_hash.as_array();
 
                 // Get metadata
-                let meta_bytes = self
-                    .db
-                    .block_handles
-                    .get(root_hash)?
-                    .expect("all 3 tables are written in 1 transaction");
+                let Some(meta_bytes) = self.db.block_handles.get(root_hash)? else {
+                    tracing::warn!(?block_id, "removing block id without a handle");
+                    batch.delete_cf(&full_block_ids_cf, key);
+                    for direction in 0..4u8 {
+                        let mut connection_key = key.to_vec();
+                        connection_key.push(direction);
+                        batch.delete_cf(&block_connections_cf, connection_key);
+                    }
+                    orphaned_block_ids_count += 1;
+                    iter.next();
+                    continue;
+                };
 
                 let calculated = BlockMeta::deserialize(&mut meta_bytes.as_ref());
                 let before_flags = calculated.flags();
@@ -320,6 +330,7 @@ impl BlobStorage {
                 package_entries_count,
                 orphaned_flags_count,
                 restored_flags_count,
+                orphaned_block_ids_count,
                 elapsed = %humantime::format_duration(started_at.elapsed()),
                 "updated block metadata flags"
             );
@@ -327,6 +338,7 @@ impl BlobStorage {
             self.open_stats = OpenStats {
                 orphaned_flags_count,
                 restored_flags_count,
+                orphaned_block_ids_count,
                 archive_count,
                 archive_min_id,
                 archive_max_id,
@@ -1011,6 +1023,50 @@ mod test {
             cassadilia::Config::default(),
         )?;
         Ok((db, handles, blocks, archives, temp_dir))
+    }
+
+    #[tokio::test]
+    async fn init_repairs_orphaned_id_from_legacy_gc_batch() -> Result<()> {
+        let (db, handles, temp_dir) = create_temp_db_and_handles().await?;
+        let mut id = create_test_block_id(1);
+        id.root_hash = HashBytes([1; 32]);
+        let mut retained = create_test_block_id(2);
+        retained.root_hash = HashBytes([2; 32]);
+        for block_id in [id, retained] {
+            let handle = create_handle_with_flags(block_id, BlockFlags::empty(), &handles);
+            handles.store_handle(&handle, true);
+        }
+
+        // The old intermediate batch committed handle deletes while its ID range
+        // remained open. A crash here leaves the ID and connections on disk.
+        let mut legacy_batch = rocksdb::WriteBatch::default();
+        legacy_batch.delete_cf(&db.block_handles.cf(), id.root_hash);
+        let mut connection_key = PartialBlockId::from(id).to_vec();
+        connection_key.push(0);
+        legacy_batch.put_cf(&db.block_connections.cf(), &connection_key, [0u8; 80]);
+        db.rocksdb().write(legacy_batch)?;
+        assert!(
+            db.full_block_ids
+                .get(PartialBlockId::from(id).to_vec())?
+                .is_some()
+        );
+        assert!(db.block_handles.get(id.root_hash)?.is_none());
+
+        let storage = BlobStorage::new(db.clone(), handles, temp_dir.path(), false).await?;
+        assert_eq!(storage.open_stats().orphaned_block_ids_count, 1);
+        assert!(
+            db.full_block_ids
+                .get(PartialBlockId::from(id).to_vec())?
+                .is_none()
+        );
+        assert!(db.block_connections.get(connection_key)?.is_none());
+        assert!(
+            db.full_block_ids
+                .get(PartialBlockId::from(retained).to_vec())?
+                .is_some()
+        );
+        assert!(db.block_handles.get(retained.root_hash)?.is_some());
+        Ok(())
     }
 
     pub async fn store_block_data(

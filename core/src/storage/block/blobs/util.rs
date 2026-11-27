@@ -110,6 +110,14 @@ pub fn remove_blocks(
             }
         }
 
+        #[cfg(test)]
+        if let Some(marker) = std::env::var_os("TYCHO_GC_CRASH_AFTER_CAS") {
+            std::fs::write(marker, [])?;
+            loop {
+                std::thread::park();
+            }
+        }
+
         tracing::debug!(%from, %to, "delete_range");
         Ok(())
     };
@@ -180,12 +188,24 @@ pub fn remove_blocks(
             max_blocks_per_batch,
             Some(max_blocks_per_batch) if batch_len >= max_blocks_per_batch
         ) {
+            // A crash after this write must not leave an ID without its handle.
+            // Close the active range in the same RocksDB batch as handle deletes.
+            if let Some((from, to)) = current_range.take() {
+                delete_range(&mut batch, &from, &to)?;
+            }
             tracing::info!(
                 total_blocks_removed = stats.total_blocks_removed,
                 "applying intermediate batch",
             );
             let batch = std::mem::take(&mut batch);
             raw.write(batch)?;
+            #[cfg(test)]
+            if let Some(marker) = std::env::var_os("TYCHO_GC_CRASH_AFTER_BATCH") {
+                std::fs::write(marker, [])?;
+                loop {
+                    std::thread::park();
+                }
+            }
             batch_len = 0;
         }
 
@@ -204,4 +224,185 @@ pub fn remove_blocks(
 
     // Done
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use anyhow::{Context, Result};
+    use tycho_storage::{StorageConfig, StorageContext};
+
+    use super::*;
+    use crate::storage::block::blobs::test::create_test_block_id;
+    use crate::storage::{BlockHandleStorage, CoreDb, NewBlockMeta};
+
+    #[tokio::test]
+    async fn block_gc_survives_sigkill_after_intermediate_batch() -> Result<()> {
+        if let Some(marker_path) = std::env::var_os("TYCHO_GC_CRASH_AFTER_BATCH") {
+            let marker_path = std::path::PathBuf::from(marker_path);
+            let path = marker_path
+                .parent()
+                .context("GC marker has no parent directory")?;
+            let ctx = StorageContext::new(StorageConfig::new_potato(path)).await?;
+            let db: CoreDb = ctx.open_preconfigured("db")?;
+            let handles = Arc::new(BlockHandleStorage::new(db.clone()));
+            let storage = BlobStorage::new(db, handles.clone(), path, false).await?;
+            for seqno in [1, 2] {
+                let mut id = create_test_block_id(seqno);
+                id.root_hash = HashBytes([seqno as u8; 32]);
+                let (handle, _) = handles.create_or_load_handle(&id, NewBlockMeta {
+                    is_key_block: false,
+                    gen_utime: 1,
+                    ref_by_mc_seqno: seqno,
+                });
+                handles.store_handle(&handle, true);
+            }
+            remove_blocks(&storage, Some(1), 10, ShardHeights::default(), None)?;
+            anyhow::bail!("GC returned without reaching the crash point");
+        }
+
+        let temp_dir = tempfile::tempdir()?;
+        let marker = temp_dir.path().join("batch_written");
+        let mut child = Command::new(std::env::current_exe()?)
+            .args(["--exact", "storage::block::blobs::util::tests::block_gc_survives_sigkill_after_intermediate_batch"])
+            .env("TYCHO_GC_CRASH_AFTER_BATCH", &marker)
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !marker.exists() {
+            if let Some(status) = child.try_wait()? {
+                anyhow::bail!("GC child exited before the batch write: {status}");
+            }
+            if Instant::now() >= deadline {
+                child.kill()?;
+                child.wait()?;
+                anyhow::bail!("timed out waiting for GC batch");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.kill()?;
+        let status = child.wait()?;
+        assert_eq!(status.signal(), Some(9));
+
+        let ctx = StorageContext::new(StorageConfig::new_potato(temp_dir.path())).await?;
+        let db: CoreDb = ctx.open_preconfigured("db")?;
+        let handles = Arc::new(BlockHandleStorage::new(db.clone()));
+        let storage = BlobStorage::new(db.clone(), handles, temp_dir.path(), false)
+            .await
+            .context("block storage failed to restart after SIGKILL during GC")?;
+        let mut first = create_test_block_id(1);
+        first.root_hash = HashBytes([1; 32]);
+        assert!(
+            db.full_block_ids
+                .get(PartialBlockId::from(&first).to_vec())?
+                .is_none()
+        );
+        assert!(db.block_handles.get(first.root_hash)?.is_none());
+        let mut second = create_test_block_id(2);
+        second.root_hash = HashBytes([2; 32]);
+        assert!(
+            db.full_block_ids
+                .get(PartialBlockId::from(&second).to_vec())?
+                .is_some()
+        );
+        assert!(db.block_handles.get(second.root_hash)?.is_some());
+        remove_blocks(&storage, Some(1), 10, ShardHeights::default(), None)?;
+        assert!(
+            db.full_block_ids
+                .get(PartialBlockId::from(&second).to_vec())?
+                .is_none()
+        );
+        drop(storage);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn block_gc_survives_sigkill_after_cas_deletion_across_shards() -> Result<()> {
+        if let Some(marker_path) = std::env::var_os("TYCHO_GC_CRASH_AFTER_CAS") {
+            let marker_path = std::path::PathBuf::from(marker_path);
+            let path = marker_path.parent().context("GC marker has no parent")?;
+            let ctx = StorageContext::new(StorageConfig::new_potato(path)).await?;
+            let db: CoreDb = ctx.open_preconfigured("db")?;
+            let handles = Arc::new(BlockHandleStorage::new(db.clone()));
+            let storage = BlobStorage::new(db, handles.clone(), path, false).await?;
+            for (shard, seqno, hash) in [
+                (ShardIdent::MASTERCHAIN, 1, 1),
+                (ShardIdent::BASECHAIN, 1, 2),
+                (ShardIdent::BASECHAIN, 2, 3),
+            ] {
+                let mut id = create_test_block_id(seqno);
+                id.shard = shard;
+                id.root_hash = HashBytes([hash; 32]);
+                let (handle, _) = handles.create_or_load_handle(&id, NewBlockMeta {
+                    is_key_block: false,
+                    gen_utime: 1,
+                    ref_by_mc_seqno: seqno,
+                });
+                handle.meta().add_flags(BlockFlags::HAS_DATA);
+                handles.store_handle(&handle, true);
+                let mut entry = storage.blocks().put(PackageEntryKey::block(&id))?;
+                entry.write(&tycho_util::compression::zstd_compress_simple(b"block"))?;
+                entry.finish()?;
+            }
+            remove_blocks(&storage, Some(10), 10, ShardHeights::default(), None)?;
+            anyhow::bail!("GC returned without reaching the CAS crash point");
+        }
+
+        let temp_dir = tempfile::tempdir()?;
+        let marker = temp_dir.path().join("cas_deleted");
+        let mut child = Command::new(std::env::current_exe()?)
+            .args(["--exact", "storage::block::blobs::util::tests::block_gc_survives_sigkill_after_cas_deletion_across_shards"])
+            .env("TYCHO_GC_CRASH_AFTER_CAS", &marker)
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !marker.exists() {
+            if let Some(status) = child.try_wait()? {
+                anyhow::bail!("GC child exited before CAS deletion: {status}");
+            }
+            if Instant::now() >= deadline {
+                child.kill()?;
+                child.wait()?;
+                anyhow::bail!("timed out waiting for GC CAS deletion");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.kill()?;
+        assert_eq!(child.wait()?.signal(), Some(9));
+
+        let ctx = StorageContext::new(StorageConfig::new_potato(temp_dir.path())).await?;
+        let db: CoreDb = ctx.open_preconfigured("db")?;
+        let handles = Arc::new(BlockHandleStorage::new(db.clone()));
+        let storage = BlobStorage::new(db.clone(), handles.clone(), temp_dir.path(), false).await?;
+        assert_eq!(storage.open_stats().orphaned_flags_count, 2);
+        let mut first = create_test_block_id(1);
+        first.shard = ShardIdent::BASECHAIN;
+        first.root_hash = HashBytes([2; 32]);
+        assert!(
+            db.full_block_ids
+                .get(PartialBlockId::from(first).to_vec())?
+                .is_some()
+        );
+        assert!(db.block_handles.get(first.root_hash)?.is_some());
+        assert!(!handles.load_handle(&first).unwrap().has_data());
+        remove_blocks(&storage, Some(10), 10, ShardHeights::default(), None)?;
+        for (shard, seqno, hash) in [
+            (ShardIdent::MASTERCHAIN, 1, 1),
+            (ShardIdent::BASECHAIN, 1, 2),
+            (ShardIdent::BASECHAIN, 2, 3),
+        ] {
+            let mut id = create_test_block_id(seqno);
+            id.shard = shard;
+            id.root_hash = HashBytes([hash; 32]);
+            assert!(
+                db.full_block_ids
+                    .get(PartialBlockId::from(id).to_vec())?
+                    .is_none()
+            );
+            assert!(db.block_handles.get(id.root_hash)?.is_none());
+        }
+        Ok(())
+    }
 }
