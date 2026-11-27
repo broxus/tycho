@@ -259,6 +259,22 @@ describe("Config P7 governance regression harness", () => {
     expect((await getStoredProposal(proposal.hash))?.content.paramValue).toBeNull();
   });
 
+  it("acknowledges a proposal when configured storage prices are zero", async () => {
+    params.setRaw(11, makeCandidate010VotingSetup(true));
+    blockchain.setConfig(params.toCell());
+    const data = await getters().getData();
+    data.configRoot.set(11, params.getRaw(11)!);
+    await replaceConfigData(data);
+
+    const proposal = await createProposal({
+      paramIdx: 101,
+      paramValue: beginCell().storeUint(1, 1).endCell(),
+      isCritical: false,
+    });
+    expect(responseTag(proposal.tx)).toBe(ANSWER_TAG_PROPOSAL_CREATED);
+    expect(await getStoredProposal(proposal.hash)).not.toBeNull();
+  });
+
   const specialProposalCases: Array<{
     name: string;
     paramIdx: number;
@@ -577,7 +593,7 @@ function makeValidatorRound(
   return { keyPairs, vset, cell };
 }
 
-function makeCandidate010VotingSetup(): Cell {
+function makeCandidate010VotingSetup(free = false): Cell {
   const normal = makeProposalSetup({
     minTotalRounds: 2,
     maxTotalRounds: 3,
@@ -585,8 +601,8 @@ function makeCandidate010VotingSetup(): Cell {
     maxLosses: 2,
     minStoreSec: NORMAL_MIN_STORE_SEC,
     maxStoreSec: 10_000_000,
-    bitPrice: 1,
-    cellPrice: 500,
+    bitPrice: free ? 0 : 1,
+    cellPrice: free ? 0 : 500,
   });
   const critical = makeProposalSetup({
     minTotalRounds: 4,
@@ -595,8 +611,8 @@ function makeCandidate010VotingSetup(): Cell {
     maxLosses: 2,
     minStoreSec: CRITICAL_MIN_STORE_SEC,
     maxStoreSec: 20_000_000,
-    bitPrice: 2,
-    cellPrice: 1_000,
+    bitPrice: free ? 0 : 2,
+    cellPrice: free ? 0 : 1_000,
   });
   return beginCell()
     .storeUint(0x91, 8)

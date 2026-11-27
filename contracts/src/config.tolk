@@ -687,7 +687,7 @@ fun processCreateProposal(sender: address, queryId: int, body: slice, msgValue: 
 
     var mode = 0;
     var answerTag = 0;
-    if (price > 0) {
+    if (price >= 0) {
         // Proposal was created, reserve funds to store it for its lifetime.
         reserveToncoinsOnBalance(price, RESERVE_MODE_INCREASE_BY_ORIGINAL_BALANCE);
         mode = SEND_MODE_CARRY_ALL_BALANCE;
