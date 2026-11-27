@@ -626,6 +626,7 @@ fn make_default_params() -> Result<BlockchainConfigParams> {
             GlobalCapability::CapOffHypercube,
             GlobalCapability::CapMyCode,
             GlobalCapability::CapFixTupleIndexBug,
+            GlobalCapability::CapSignatureWithId,
         ]),
     })?;
 
@@ -1797,6 +1798,12 @@ mod tests {
     #[test]
     fn genesis_rejects_elector_gas_envelope_overrun() {
         let mut config = ZerostateConfig::default();
+        assert!(config
+            .params
+            .get_global_version()
+            .unwrap()
+            .capabilities
+            .contains(GlobalCapability::CapSignatureWithId));
         assert_eq!(
             config
                 .params
