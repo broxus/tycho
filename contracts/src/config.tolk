@@ -23,6 +23,8 @@ const VOTE_ACCEPTED = 2
 const VOTE_ACCEPTED_EXECUTE_NORMAL = 6
 const VOTE_ACCEPTED_EXECUTE_CRITICAL = 7
 const SIGNED_PROPOSAL_VOTE_TAG = 0x566f7445
+const PARAM_IDX_MC_GAS_PRICES = 20
+const MIN_MASTER_SPECIAL_GAS_LIMIT = 1000000
 
 /// Special param id to change public key.
 /// NOTE: Only works if changing via proposal.
@@ -520,6 +522,11 @@ fun CheckedProposal.prepare(
             return CheckedProposal { paramIdx: null, paramValue: null };
         }
     }
+    if (content.paramIdx == PARAM_IDX_MC_GAS_PRICES) {
+        if (content.paramValue == null || !isSafeMasterchainGasPrices(content.paramValue!)) {
+            return CheckedProposal { paramIdx: null, paramValue: null };
+        }
+    }
 
     // Check current value hash if the proposal expects a specific value to be changed.
     val currentValue = configDict.iDictGetRefOrNull(PARAM_KEY_LEN, content.paramIdx);
@@ -616,6 +623,7 @@ fun executeAction(mutate data: Storage, op: int, body: slice) {
             body.assertEnd();
             assert(index != 0 || isValidConfigAddressValue(value), 42);
             assert(index != PARAM_IDX_VOTE_CONFIG || isValidVotingSetup(value), 42);
+            assert(index != PARAM_IDX_MC_GAS_PRICES || isSafeMasterchainGasPrices(value), 42);
             (data.configRoot as dict).iDictSetRef(32, index, value);
         }
         else => {
@@ -630,6 +638,30 @@ fun isValidConfigAddressValue(value: cell): bool {
     val cs = value.beginParse();
     val (bits, refs) = cs.remainingBitsAndRefsCount();
     return workchain == MASTERCHAIN && bits == 256 && refs == 0 && cs.preloadUint(256) == addrHash;
+}
+
+/// Preserve enough gas for a master action even if governance changes p20.
+fun isSafeMasterchainGasPrices(value: cell): bool {
+    var cs = value.beginParse();
+    val (bits, refs) = cs.remainingBitsAndRefsCount();
+    if (refs != 0 || (bits != 592 && bits != 456)) {
+        return false;
+    }
+    var tag = cs.loadUint(8);
+    if (tag == 0xd1) {
+        if (bits != 592) {
+            return false;
+        }
+        cs.skipBits(128);
+        tag = cs.loadUint(8);
+    } else if (bits != 456) {
+        return false;
+    }
+    if (tag != 0xde) {
+        return false;
+    }
+    cs.skipBits(128);
+    return cs.loadUint(64) >= MIN_MASTER_SPECIAL_GAS_LIMIT;
 }
 
 /// Sends a message with a new code to the current elector contract.
@@ -742,6 +774,10 @@ fun registerVotingProposal(ttl: int, rawContent: cell, isCritical: bool, msgValu
     if (content.paramIdx == PARAM_IDX_VOTE_CONFIG
         && content.paramValue != null
         && !isValidVotingSetup(content.paramValue!)) {
+        errorCode = ANSWER_TAG_PROPOSAL_INVALID_VALUE;
+    }
+    if (content.paramIdx == PARAM_IDX_MC_GAS_PRICES
+        && (content.paramValue == null || !isSafeMasterchainGasPrices(content.paramValue!))) {
         errorCode = ANSWER_TAG_PROPOSAL_INVALID_VALUE;
     }
 

@@ -438,6 +438,25 @@ describe("Config", () => {
     expect((await getters(blockchain, config).getParams()).getRaw(11)).toEqualCell(value);
   });
 
+  it("rejects masterchain gas limits that strand the master path", async () => {
+    const original = (await getters(blockchain, config).getParams()).getRaw(20)!;
+    const lowGas = withSpecialGasLimit(original, 20_000n);
+    const signed = beginCell().storeUint(0x43665021, 32)
+      .storeUint(0, 32).storeUint(0xffffffff, 32)
+      .storeInt(20, 32).storeRef(lowGas).endCell();
+    const body = beginCell()
+      .storeBuffer(sign(signed.hash(), masterKey.secretKey))
+      .storeSlice(signed.asSlice()).endCell();
+    const tx = await config.receiveMessage({
+      info: { type: "external-in", dest: CONFIG_ADDR, importFee: 0n }, body,
+    });
+    assert(tx.description.type === "generic");
+    assert(tx.description.computePhase.type === "vm");
+    expect(tx.description.computePhase.exitCode).toBe(42);
+    expect((await getters(blockchain, config).getParams()).getRaw(20))
+      .toEqualCell(original);
+  });
+
   it("requires the network signature id for master messages when enabled", async () => {
     params.setSignatureModifiers({ signatureWithId: true, signatureDomain: false });
     blockchain.setConfig(params.toCell());
@@ -466,4 +485,25 @@ function getters(
   config: SmartContract
 ): SandboxContract<Config> {
   return blockchain.openContract(Config.createFromAddress(config.address));
+}
+
+function withSpecialGasLimit(source: Cell, limit: bigint): Cell {
+  const cs = source.beginParse();
+  const prefix = cs.loadUint(8);
+  assert(prefix === 0xd1);
+  const flatLimit = cs.loadUintBig(64);
+  const flatPrice = cs.loadUintBig(64);
+  const tag = cs.loadUint(8);
+  assert(tag === 0xde);
+  const gasPrice = cs.loadUintBig(64);
+  const gasLimit = cs.loadUintBig(64);
+  cs.loadUintBig(64);
+  const suffix = Array.from({ length: 4 }, () => cs.loadUintBig(64));
+  cs.endParse();
+  let builder = beginCell().storeUint(prefix, 8).storeUint(flatLimit, 64)
+    .storeUint(flatPrice, 64).storeUint(tag, 8)
+    .storeUint(gasPrice, 64).storeUint(gasLimit, 64)
+    .storeUint(limit, 64);
+  for (const value of suffix) builder = builder.storeUint(value, 64);
+  return builder.endCell();
 }
