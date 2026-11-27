@@ -143,6 +143,10 @@ impl PeerScheduleStateful {
             })
             .collect::<FastHashMap<_, _>>();
         self.active_subset[3] = Arc::new(peers_state);
+        self.refresh_broadcast_receivers();
+    }
+
+    fn refresh_broadcast_receivers(&mut self) {
         self.broadcast_receivers = self.active_subset[2]
             .iter()
             .chain(self.active_subset[3].iter())
@@ -163,6 +167,7 @@ impl PeerScheduleStateful {
 
         self.validator_set.rotate_left(1);
         self.active_subset.rotate_left(1);
+        self.refresh_broadcast_receivers();
     }
 
     /// on epoch change
@@ -247,6 +252,31 @@ mod tests {
             assert!(!current_signers.contains_key(peer_id));
             assert_eq!(scheduled_signers.get(peer_id), Some(&PeerState::Resolved));
             assert!(state.broadcast_receivers().contains(peer_id));
+        }
+    }
+
+    #[test]
+    fn rotation_removes_previous_only_broadcast_receivers() {
+        let previous = [PeerId([1; 32]), PeerId([2; 32]), PeerId([3; 32])];
+        let current = [PeerId([4; 32]), PeerId([5; 32]), PeerId([6; 32])];
+
+        let mut state = PeerScheduleStateful::default();
+        let _ = state.set_next_validator_set(&previous, previous.iter().copied().collect());
+        state.set_next_subset(&subset(&previous));
+        state.epoch_starts.next = Some(Round(2));
+        state.rotate();
+
+        let all_resolved = previous.iter().chain(&current).copied().collect();
+        let _ = state.set_next_validator_set(&current, all_resolved);
+        state.set_next_subset(&subset(&current));
+        state.epoch_starts.next = Some(Round(4));
+        state.rotate();
+
+        for peer in previous {
+            assert!(!state.broadcast_receivers().contains(&peer));
+        }
+        for peer in current {
+            assert!(state.broadcast_receivers().contains(&peer));
         }
     }
 }
