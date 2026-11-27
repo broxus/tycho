@@ -198,6 +198,14 @@ impl BlockchainBlockProvider {
                 |res| async move {
                     match res {
                         Ok(res) => match res.data {
+                            Some(data) if data.block_id != *block_id => {
+                                res.neighbour.punish(PunishReason::Malicious);
+                                tracing::warn!(
+                                    requested_block_id = %block_id,
+                                    received_block_id = %data.block_id,
+                                    "got response for an unknown block id"
+                                );
+                            }
                             Some(data) => {
                                 let parsed = self
                                     .process_received_block(mc_block_id, data, res.neighbour)
