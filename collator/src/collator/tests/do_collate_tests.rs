@@ -2,7 +2,98 @@ use tycho_block_util::queue::{QueueKey, QueuePartitionIdx};
 use tycho_types::models::*;
 use tycho_util::FastHashMap;
 
+use super::CollatorStdImpl;
+use crate::collator::types::BlockCollationDataBuilder;
 use crate::types::ProcessedToByPartitions;
+
+#[test]
+fn burned_shard_fees_are_not_recovered() -> anyhow::Result<()> {
+    use std::num::NonZeroU32;
+
+    use anyhow::Context;
+    use tycho_types::cell::HashBytes;
+    use tycho_types::num::Tokens;
+
+    let mut config = BlockchainConfig::new_empty(HashBytes([1; 32]));
+    config
+        .set_burning_config(&BurningConfig {
+            blackhole_addr: None,
+            fee_burn_num: 1,
+            fee_burn_denom: NonZeroU32::new(2).unwrap(),
+        })
+        .context("set burning config")?;
+    config
+        .set_fee_collector_address(&HashBytes([2; 32]))
+        .context("set collector")?;
+    config
+        .set_gas_prices(
+            true,
+            &GasLimitsPrices {
+                gas_price: 1 << 16,
+                ..Default::default()
+            },
+        )
+        .context("set gas prices")?;
+    config
+        .set_block_creation_rewards(&BlockCreationRewards {
+            masterchain_block_fee: Tokens::ZERO,
+            basechain_block_fee: Tokens::ZERO,
+        })
+        .context("set rewards")?;
+
+    let mut builder = BlockCollationDataBuilder::new(
+        BlockIdShort {
+            shard: ShardIdent::MASTERCHAIN,
+            seqno: 1,
+        },
+        HashBytes::ZERO,
+        0,
+        0,
+        HashBytes::ZERO,
+        None,
+    );
+    builder
+        .store_shard_fees(
+            ShardIdent::new_full(0),
+            ShardFeeCreated {
+                fees: Tokens::new(4_000_000_000).into(),
+                create: CurrencyCollection::ZERO,
+            },
+        )
+        .context("store shard fees")?;
+    let limits = BlockParamLimits {
+        underload: 0,
+        soft_limit: 0,
+        hard_limit: 0,
+    };
+    let mut data = builder.build(
+        0,
+        BlockLimits {
+            bytes: limits,
+            gas: limits,
+            lt_delta: limits,
+        },
+    );
+
+    CollatorStdImpl::init_value_flow(
+        &config,
+        &CurrencyCollection::ZERO,
+        &CurrencyCollection::ZERO,
+        &CurrencyCollection::ZERO,
+        &mut data,
+    )
+    .context("init value flow")?;
+    assert_eq!(data.value_flow.burned.tokens, Tokens::new(2_000_000_000));
+    let mut fee_pool = CurrencyCollection::ZERO;
+    fee_pool
+        .try_add_assign(&data.value_flow.fees_collected)
+        .context("add collected fees")?;
+    fee_pool
+        .try_sub_assign(&data.value_flow.recovered)
+        .context("subtract recovered fees")?;
+    assert_eq!(fee_pool, CurrencyCollection::ZERO);
+    Ok(())
+}
 
 fn calculate_min_internals_processed_to_for_shard(
     shard_id: &ShardIdent,
