@@ -17,7 +17,9 @@ use crate::storage::{
     PersistentStateKind, PersistentStateMeta, PersistentStatePartInfo, PersistentStatePrefix,
     ShardStateWriter, validate_persistent_state_split_metadata,
 };
-use crate::util::downloader::{DownloaderError, DownloaderResponseHandle, download_and_decompress};
+use crate::util::downloader::{
+    DownloadProgress, DownloaderError, DownloaderResponseHandle, download_and_decompress,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct S3ClientConfig {

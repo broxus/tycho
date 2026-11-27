@@ -27,7 +27,7 @@ use super::starter_client::PersistentStateDownloadBudget;
 use super::{ColdBootType, StarterInner, ZerostateProvider};
 use crate::block_strider::{CheckProof, ProofChecker};
 use crate::blockchain_rpc::BlockchainRpcClient;
-use crate::overlay_client::PunishReason;
+use crate::overlay_client::{PunishReason, QueryResponseHandle};
 use crate::proto::blockchain::{KeyBlockProof, ZerostateProof};
 use crate::storage::shard_state::{RawImportSession, StoreStateRawError};
 use crate::storage::{
@@ -124,7 +124,7 @@ impl StarterInner {
         }
 
         let node_state = self.storage.node_state();
-        let block_id = node_state
+        let mut block_id = node_state
             .load_init_mc_block_id()
             .unwrap_or(self.zerostate.as_block_id());
         anyhow::ensure!(
@@ -138,6 +138,28 @@ impl StarterInner {
                 "stored zerostate id mismatch: stored={stored_zerostate_id:?}, expected={:?}",
                 self.zerostate
             );
+        }
+
+        if block_id.seqno > self.zerostate.seqno {
+            let handles = self.storage.block_handle_storage();
+            let valid = handles
+                .load_handle(&block_id)
+                .is_some_and(|handle| handle.is_key_block() && handle.has_proof());
+            if !valid {
+                let fallback = handles
+                    .key_blocks_iterator(KeyBlocksDirection::Backward)
+                    .find(|id| {
+                        id.seqno > self.zerostate.seqno
+                            && handles
+                                .load_handle(id)
+                                .is_some_and(|h| h.is_key_block() && h.has_proof())
+                    })
+                    .unwrap_or(self.zerostate.as_block_id());
+                tracing::warn!(invalid_init_block_id = %block_id, fallback = %fallback,
+                    "stored init block is not a key block; recovering");
+                node_state.store_init_mc_block_id(&fallback);
+                block_id = fallback;
+            }
         }
 
         tracing::info!(init_block_id = %block_id, "preparing init block");
@@ -232,8 +254,8 @@ impl StarterInner {
 
             async move {
                 while let Some(block_id) = tasks_rx.recv().await {
-                    // TODO: add retry count to interrupt infinite loop
-                    'inner: loop {
+                    let mut failures = 0usize;
+                    loop {
                         tracing::debug!(%block_id, "start downloading next key blocks");
 
                         let res = blockchain_rpc_client
@@ -243,19 +265,16 @@ impl StarterInner {
                         match res {
                             Ok(res) => {
                                 let (handle, data) = res.split();
-                                handle.accept();
-
-                                if ids_tx.send((block_id, data.block_ids)).is_err() {
+                                if ids_tx.send((block_id, handle, data.block_ids)).is_err() {
                                     tracing::debug!(%block_id, "stop downloading next key blocks");
                                     return;
                                 }
-
-                                break 'inner;
+                                break;
                             }
                             Err(e) => {
                                 tracing::warn!(%block_id, "failed to download key block ids: {e:?}");
-
-                                tokio::time::sleep(Duration::from_secs(1)).await;
+                                failures = failures.saturating_add(1);
+                                tokio::time::sleep(key_block_retry_delay(failures)).await;
                             }
                         }
                     }
@@ -279,7 +298,25 @@ impl StarterInner {
 
         let mut retry_counter = 0usize;
         let mut failed_batch_counter = 0usize;
-        while let Some((requested_key_block, ids)) = ids_rx.recv().await {
+        while let Some((requested_key_block, handle, ids)) = ids_rx.recv().await {
+            let mut prev_seqno = requested_key_block.seqno;
+            let valid_ids = ids.len() <= BLOCKS_PER_BATCH as usize
+                && ids.iter().all(|id| {
+                    let valid = id.shard == ShardIdent::MASTERCHAIN && id.seqno > prev_seqno;
+                    prev_seqno = id.seqno;
+                    valid
+                });
+            if !valid_ids {
+                tracing::warn!(%requested_key_block, count = ids.len(), "invalid key block ids response");
+                handle.reject().punish(PunishReason::Malicious);
+                failed_batch_counter = failed_batch_counter.saturating_add(1);
+                tokio::time::sleep(key_block_retry_delay(failed_batch_counter)).await;
+                tasks_tx.send(requested_key_block)?;
+                continue;
+            }
+            // The ID supplier is responsible for the ID list, not for proof responses
+            // fetched from independently selected peers.
+            handle.accept();
             let stream = futures_util::stream::iter(ids)
                 .map(|block_id| {
                     JoinTask::new(download_block_proof_task(
@@ -288,23 +325,27 @@ impl StarterInner {
                         block_id,
                     ))
                 })
-                .buffered(PARALLEL_REQUESTS);
+                .buffer_unordered(PARALLEL_REQUESTS);
 
-            let Some(mut proofs) = stream
-                .collect::<Vec<_>>()
-                .await
-                .into_iter()
-                .collect::<Option<Vec<_>>>()
-            else {
-                failed_batch_counter += 1;
-                if failed_batch_counter >= MAX_INVALID_KEY_BLOCK_BATCH_RETRIES {
-                    tracing::warn!(%requested_key_block, "too many unavailable key block proofs");
-                    break;
+            let mut stream = pin!(stream);
+            let mut proofs = Vec::new();
+            let mut unavailable = false;
+            while let Some(proof) = stream.next().await {
+                match proof {
+                    Some(proof) => proofs.push(proof),
+                    None => {
+                        unavailable = true;
+                        break;
+                    }
                 }
+            }
+            if unavailable {
+                failed_batch_counter = failed_batch_counter.saturating_add(1);
+                tokio::time::sleep(key_block_retry_delay(failed_batch_counter)).await;
                 tasks_tx.send(requested_key_block)?;
                 continue;
-            };
-            proofs.sort_by_key(|x| *x.id());
+            }
+            proofs.sort_by_key(|(proof, _)| *proof.id());
 
             // Save previous key block to restart downloading in case of error
             let fallback_key_block = prev_key_block.clone();
@@ -313,13 +354,16 @@ impl StarterInner {
             let mut has_newer = false;
             let mut invalid_proof = false;
             let proofs_len = proofs.len();
-            for (index, proof) in proofs.into_iter().enumerate() {
+            for (index, (proof, proof_source)) in proofs.into_iter().enumerate() {
                 // Verify block proof
                 match prev_key_block.check_next_proof(&proof.data) {
                     Ok(meta)
                         if satisfies_offset(meta.gen_utime, now_utime)
                             && satisfies_seqno(meta.ref_by_mc_seqno) =>
                     {
+                        if let Some(source) = proof_source {
+                            source.accept();
+                        }
                         // Save block proof
                         let handle = self
                             .storage
@@ -350,11 +394,23 @@ impl StarterInner {
                         };
                     }
                     Ok(_) => {
+                        if let Some(source) = proof_source {
+                            source.accept();
+                        }
                         has_newer = true;
                         break;
                     }
                     Err(e) => {
-                        tracing::warn!("got invalid key block proof: {e:?}");
+                        tracing::warn!("got invalid key block proof: {:?}", e.error());
+                        if let Some(source) = proof_source {
+                            if e.is_intrinsic() {
+                                source.reject().punish(PunishReason::Malicious);
+                            } else {
+                                // The ID supplier may have skipped a key block;
+                                // that does not implicate this proof server.
+                                source.ignore();
+                            }
+                        }
                         invalid_proof = true;
                         prev_key_block = fallback_key_block;
                         break;
@@ -363,11 +419,8 @@ impl StarterInner {
             }
 
             if invalid_proof {
-                failed_batch_counter += 1;
-                if failed_batch_counter >= MAX_INVALID_KEY_BLOCK_BATCH_RETRIES {
-                    tracing::warn!(%requested_key_block, "too many invalid key block proofs");
-                    break;
-                }
+                failed_batch_counter = failed_batch_counter.saturating_add(1);
+                tokio::time::sleep(key_block_retry_delay(failed_batch_counter)).await;
                 tasks_tx.send(*prev_key_block.handle().id())?;
                 continue;
             }
@@ -1545,6 +1598,26 @@ mod resource_tests {
     use super::*;
 
     #[test]
+    fn key_block_retry_delay_remains_bounded_after_transient_failures() {
+        let delays: Vec<_> = (1..=8).map(key_block_retry_delay).collect();
+        assert_eq!(delays[0], Duration::from_secs(1));
+        assert_eq!(delays[2], Duration::from_secs(4));
+        assert_eq!(delays[5], Duration::from_secs(32));
+        assert_eq!(delays[7], Duration::from_secs(32));
+        assert_eq!(key_block_retry_delay(usize::MAX), Duration::from_secs(32));
+    }
+
+    #[test]
+    fn proof_server_is_not_blamed_for_context_dependent_linkage_failure() {
+        let skipped_key_block = KeyProofError::ContextDependent(anyhow::anyhow!(
+            "previous key block does not match the proof"
+        ));
+        assert!(!skipped_key_block.is_intrinsic());
+        let bad_proof = KeyProofError::Intrinsic(anyhow::anyhow!("invalid proof block hash"));
+        assert!(bad_proof.is_intrinsic());
+    }
+
+    #[test]
     fn downloaded_bundle_size_is_aggregate_and_uses_actual_file_lengths() -> Result<()> {
         const LIMIT: u64 = 1024;
         let temp = tempfile::tempdir()?;
@@ -1579,7 +1652,7 @@ async fn download_block_proof_task(
     storage: CoreStorage,
     rpc_client: BlockchainRpcClient,
     block_id: BlockId,
-) -> Option<BlockProofStuffAug> {
+) -> Option<(BlockProofStuffAug, Option<QueryResponseHandle>)> {
     let block_storage = storage.block_storage();
     let block_handle_storage = storage.block_handle_storage();
 
@@ -1587,7 +1660,7 @@ async fn download_block_proof_task(
     if let Some(handle) = block_handle_storage.load_handle(&block_id)
         && let Ok(proof) = block_storage.load_block_proof(&handle).await
     {
-        return Some(WithArchiveData::loaded(proof));
+        return Some((WithArchiveData::loaded(proof), None));
     }
 
     for _ in 0..MAX_KEY_BLOCK_PROOF_RETRIES {
@@ -1604,12 +1677,11 @@ async fn download_block_proof_task(
 
                 match BlockProofStuff::deserialize(&block_id, &data) {
                     Ok(proof) => {
-                        handle.accept();
-                        return Some(WithArchiveData::new(proof, data));
+                        return Some((WithArchiveData::new(proof, data), Some(handle)));
                     }
                     Err(e) => {
                         tracing::error!(%block_id, "failed to deserialize block proof: {e:?}");
-                        handle.reject();
+                        handle.reject().punish(PunishReason::Malicious);
                     }
                 }
             }
@@ -1668,12 +1740,20 @@ impl InitBlock {
         }
     }
 
-    fn check_next_proof(&self, next_proof: &BlockProofStuff) -> Result<NewBlockMeta> {
+    fn check_next_proof(
+        &self,
+        next_proof: &BlockProofStuff,
+    ) -> Result<NewBlockMeta, KeyProofError> {
         let (virt_block, virt_block_info) = next_proof
             .pre_check_block_proof()
-            .context("Failed to pre check block proof")?;
+            .context("Failed to pre check block proof")
+            .map_err(KeyProofError::Intrinsic)?;
 
-        anyhow::ensure!(virt_block_info.key_block, "expected a key block proof");
+        if !virt_block_info.key_block {
+            return Err(KeyProofError::Intrinsic(anyhow::anyhow!(
+                "expected a key block proof"
+            )));
+        }
 
         let res = NewBlockMeta {
             is_key_block: virt_block_info.key_block,
@@ -1700,11 +1780,32 @@ impl InitBlock {
             }
         }
         .map(move |_| res)
+        .map_err(KeyProofError::ContextDependent)
+    }
+}
+
+#[derive(Debug)]
+enum KeyProofError {
+    Intrinsic(anyhow::Error),
+    ContextDependent(anyhow::Error),
+}
+
+impl KeyProofError {
+    fn is_intrinsic(&self) -> bool {
+        matches!(self, Self::Intrinsic(_))
+    }
+
+    fn error(&self) -> &anyhow::Error {
+        match self {
+            Self::Intrinsic(error) | Self::ContextDependent(error) => error,
+        }
     }
 }
 
 const MAX_EMPTY_PROOF_RETRIES: usize = 10;
 const MAX_KEY_BLOCK_PROOF_RETRIES: usize = 10;
-const MAX_INVALID_KEY_BLOCK_BATCH_RETRIES: usize = 3;
+fn key_block_retry_delay(failures: usize) -> Duration {
+    Duration::from_secs(1 << failures.saturating_sub(1).min(5))
+}
 const MAX_PERSISTENT_STATE_RETRIES: usize = 10;
 const MAX_ZEROSTATE_PROOF_RETRIES: usize = 10;

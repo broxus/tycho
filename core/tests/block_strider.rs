@@ -443,7 +443,10 @@ async fn live_get_next_block_rejects_signed_block_with_wrong_predecessor() -> Re
     };
     let score_after = harness.neighbour.get_stats().score;
 
-    assert_eq!(harness.requested_ids.lock().unwrap().first(), Some(&forged_prev));
+    assert_eq!(
+        harness.requested_ids.lock().unwrap().first(),
+        Some(&forged_prev)
+    );
     assert!(
         returned_id.is_none() && score_before > score_after,
         "accepted block {returned_id:?} whose previous reference differs from {forged_prev}"

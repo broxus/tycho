@@ -770,7 +770,9 @@ impl BlockchainRpcClient {
         )
         .await;
         if matches!(&result, Err(DownloaderError::SlowDownload)) {
-            state.neighbour.punish(crate::overlay_client::PunishReason::Slow);
+            state
+                .neighbour
+                .punish(crate::overlay_client::PunishReason::Slow);
         }
         result.map_err(map_downloader_error)
     }
@@ -938,7 +940,9 @@ impl BlockchainRpcClient {
         )
         .await;
         if matches!(&result, Err(DownloaderError::SlowDownload)) {
-            archive.neighbour.punish(crate::overlay_client::PunishReason::Slow);
+            archive
+                .neighbour
+                .punish(crate::overlay_client::PunishReason::Slow);
         }
         result.map_err(map_downloader_error)
     }

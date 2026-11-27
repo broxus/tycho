@@ -103,6 +103,7 @@ struct AdversarialKeyIdService {
     sentinel: BlockId,
     target_proofs: Arc<[Bytes]>,
     sentinel_proof: Bytes,
+    override_ids: Option<Arc<[BlockId]>>,
     telemetry: Arc<WireTelemetry>,
 }
 
@@ -119,7 +120,9 @@ impl Service<ServiceRequest> for AdversarialKeyIdService {
                     .telemetry
                     .anchor_requests
                     .fetch_add(1, Ordering::AcqRel);
-                if request < self.target_proofs.len() {
+                if let Some(ids) = &self.override_ids {
+                    ids.to_vec()
+                } else if request < self.target_proofs.len() {
                     vec![self.target]
                 } else {
                     Vec::new()
@@ -212,12 +215,9 @@ async fn p8_c021_a_domain_same_authority_positive_control() -> Result<()> {
         &key_a,
     )?;
 
-    let result = run_boot_case(
-        "a-domain-positive",
-        state_a,
-        target.clone(),
-        vec![target.bytes.clone()],
-    )
+    let result = run_boot_case("a-domain-positive", state_a, target.clone(), vec![
+        target.bytes.clone(),
+    ])
     .await?;
     ensure!(
         result.boot_result.as_ref().is_ok(),
@@ -232,12 +232,17 @@ async fn p8_c021_a_domain_same_authority_positive_control() -> Result<()> {
 async fn cold_boot_rejects_non_key_block_in_key_id_response() -> Result<()> {
     let signer = test_key(0x41);
     let zerostate = make_zerostate(DOMAIN_A, &signer)?;
+    let ordinary_utime = ((zerostate.gen_utime >> 17) + 1) << 17;
+    ensure!(
+        BlockStuff::compute_is_persistent(ordinary_utime, zerostate.gen_utime),
+        "test block does not cross a persistence boundary"
+    );
     let ordinary = make_proof(
         DOMAIN_A,
         1,
         &zerostate.id.as_block_id(),
         0,
-        zerostate.gen_utime,
+        ordinary_utime,
         &zerostate.config,
         &signer,
         false,
@@ -282,10 +287,162 @@ async fn cold_boot_rejects_non_key_block_in_key_id_response() -> Result<()> {
     let snapshot = snapshot(&storage, &ordinary.id()).await?;
     eprintln!("non-key cold boot: outcome={outcome:?}, snapshot={snapshot:?}");
     ensure!(
-        !snapshot.target_has_proof && snapshot.init_mc != Some(ordinary.id()),
+        !snapshot.target_has_proof && snapshot.init_mc == Some(zerostate.id.as_block_id()),
         "cold boot persisted a non-key block as a key block"
     );
-    ensure!(outcome.is_ok(), "cold boot stalled after rejecting the proof");
+    ensure!(
+        outcome.is_ok(),
+        "cold boot stalled after rejecting the proof"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_boot_recovers_persisted_non_key_init_block() -> Result<()> {
+    let signer = test_key(0x41);
+    let zerostate = make_zerostate(DOMAIN_A, &signer)?;
+    let ordinary = make_proof(
+        DOMAIN_A,
+        1,
+        &zerostate.id.as_block_id(),
+        0,
+        zerostate.gen_utime + 1,
+        &zerostate.config,
+        &signer,
+        false,
+        None,
+    )?;
+    let temp = tempfile::tempdir()?;
+    let storage = open_storage(temp.path()).await?;
+    storage
+        .block_storage()
+        .store_block_proof(
+            &WithArchiveData::new(ordinary.proof.clone(), ordinary.bytes.clone()),
+            MaybeExistingHandle::New(NewBlockMeta {
+                is_key_block: false,
+                gen_utime: zerostate.gen_utime + 1,
+                ref_by_mc_seqno: 1,
+            }),
+        )
+        .await?;
+    storage.node_state().store_init_mc_block_id(&ordinary.id());
+    let loopback = make_loopback_rpc(
+        zerostate.id.compute_public_overlay_id(),
+        zerostate.id.as_block_id(),
+        ordinary.id(),
+        ordinary.id(),
+        Vec::new().into(),
+        ordinary.bytes.clone(),
+    )
+    .await?;
+    let zerostate_path = write_zerostate(temp.path(), &zerostate.bytes)?;
+    let starter = Starter::builder()
+        .with_storage(storage.clone())
+        .with_blockchain_rpc_client(loopback.client)
+        .with_zerostate_id(zerostate.id)
+        .with_config(StarterConfig::default())
+        .ignore_states(true)
+        .build();
+    let boot = tokio::time::timeout(
+        Duration::from_secs(8),
+        starter.cold_boot(
+            ColdBootType::LatestPersistent,
+            Some(FileZerostateProvider(vec![zerostate_path])),
+        ),
+    )
+    .await
+    .context("boot stalled on a persisted non-key init block")??;
+    ensure!(
+        boot == zerostate.id.as_block_id(),
+        "unexpected boot anchor: {boot}"
+    );
+    ensure!(
+        storage.node_state().load_init_mc_block_id() == Some(boot),
+        "invalid init block was not replaced"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_boot_rejects_oversized_key_id_response() -> Result<()> {
+    let signer = test_key(0x41);
+    let zerostate = make_zerostate(DOMAIN_A, &signer)?;
+    let target = make_key_proof(
+        DOMAIN_A,
+        1,
+        &zerostate.id.as_block_id(),
+        0,
+        zerostate.gen_utime + 1,
+        &zerostate.config,
+        &signer,
+    )?;
+    let oversized: Arc<[BlockId]> = (1..=11)
+        .map(|seqno| BlockId {
+            seqno,
+            ..target.id()
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let duplicate: Arc<[BlockId]> = vec![target.id(), target.id()].into();
+    for (case, ids) in [("oversized", oversized), ("duplicate", duplicate)] {
+        check_invalid_key_id_response(case, &zerostate, &target, ids).await?;
+    }
+    Ok(())
+}
+
+async fn check_invalid_key_id_response(
+    case: &str,
+    zerostate: &StateFixture,
+    target: &ProofFixture,
+    ids: Arc<[BlockId]>,
+) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let storage = open_storage(temp.path()).await?;
+    let loopback = make_loopback_rpc_with_ids(
+        zerostate.id.compute_public_overlay_id(),
+        zerostate.id.as_block_id(),
+        target.id(),
+        target.id(),
+        vec![target.bytes.clone()].into(),
+        target.bytes.clone(),
+        Some(ids),
+    )
+    .await?;
+    let zerostate_path = write_zerostate(temp.path(), &zerostate.bytes)?;
+    let starter = Starter::builder()
+        .with_storage(storage.clone())
+        .with_blockchain_rpc_client(loopback.client)
+        .with_zerostate_id(zerostate.id)
+        .with_config(StarterConfig::default())
+        .ignore_states(true)
+        .build();
+    let boot = tokio::time::timeout(
+        Duration::from_secs(8),
+        starter.cold_boot(
+            ColdBootType::LatestPersistent,
+            Some(FileZerostateProvider(vec![zerostate_path])),
+        ),
+    )
+    .await;
+    ensure!(
+        boot.is_err(),
+        "{case} key ID list made cold boot proceed from an old state"
+    );
+    ensure!(
+        loopback.telemetry.anchor_requests.load(Ordering::Acquire) >= 4,
+        "{case} key ID list stopped discovery after a few failures"
+    );
+    ensure!(
+        storage
+            .block_handle_storage()
+            .load_handle(&target.id())
+            .is_none(),
+        "{case} key ID list reached proof storage"
+    );
+    ensure!(
+        loopback.telemetry.proof_requests.load(Ordering::Acquire) == 0,
+        "{case} key ID list triggered proof downloads"
+    );
     Ok(())
 }
 
@@ -304,24 +461,28 @@ async fn cold_boot_retries_key_ids_after_unavailable_proof() -> Result<()> {
     )?;
     let result = tokio::time::timeout(
         Duration::from_secs(8),
-        run_boot_case(
-            "unavailable-proof",
-            zerostate,
-            target,
-            vec![Bytes::new()],
-        ),
+        run_boot_case("unavailable-proof", zerostate, target, vec![Bytes::new()]),
     )
     .await
     .context("cold boot remained stuck on an unavailable key-block proof")??;
-    ensure!(result.boot_result.is_ok(), "cold boot failed instead of retrying key IDs");
-    ensure!(!result.after.target_has_proof, "invalid proof was persisted");
+    ensure!(
+        result.boot_result.is_ok(),
+        "cold boot failed instead of retrying key IDs"
+    );
+    ensure!(
+        !result.after.target_has_proof,
+        "invalid proof was persisted"
+    );
     ensure!(result.proof_requests > 0, "proof request was not exercised");
-    ensure!(result.anchors.len() > 1, "key block IDs were not requested again");
+    ensure!(
+        result.anchors.len() > 1,
+        "key block IDs were not requested again"
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn cold_boot_stops_retrying_repeated_unavailable_proof() -> Result<()> {
+async fn cold_boot_keeps_retrying_repeated_unavailable_proof() -> Result<()> {
     let signer = test_key(0x41);
     let zerostate = make_zerostate(DOMAIN_A, &signer)?;
     let target = make_key_proof(
@@ -333,20 +494,49 @@ async fn cold_boot_stops_retrying_repeated_unavailable_proof() -> Result<()> {
         &zerostate.config,
         &signer,
     )?;
-    let result = tokio::time::timeout(
+    let temp = tempfile::tempdir()?;
+    let storage = open_storage(temp.path()).await?;
+    let loopback = make_loopback_rpc_with_ids(
+        zerostate.id.compute_public_overlay_id(),
+        zerostate.id.as_block_id(),
+        target.id(),
+        target.id(),
+        vec![Bytes::new(); 100].into(),
+        target.bytes.clone(),
+        None,
+    )
+    .await?;
+    let zerostate_path = write_zerostate(temp.path(), &zerostate.bytes)?;
+    let starter = Starter::builder()
+        .with_storage(storage.clone())
+        .with_blockchain_rpc_client(loopback.client)
+        .with_zerostate_id(zerostate.id)
+        .with_config(StarterConfig::default())
+        .ignore_states(true)
+        .build();
+    let boot = tokio::time::timeout(
         Duration::from_secs(8),
-        run_boot_case(
-            "repeated-unavailable-proof",
-            zerostate,
-            target,
-            vec![Bytes::new(); 100],
+        starter.cold_boot(
+            ColdBootType::LatestPersistent,
+            Some(FileZerostateProvider(vec![zerostate_path])),
         ),
     )
-    .await
-    .context("cold boot remained stuck on repeated unavailable key-block proofs")??;
-    ensure!(result.boot_result.is_ok(), "cold boot failed after bounded retries");
-    ensure!(!result.after.target_has_proof, "unavailable proof was persisted");
-    ensure!(result.anchors.len() == 3, "invalid key ID batches were not bounded");
+    .await;
+    ensure!(
+        boot.is_err(),
+        "cold boot proceeded from an old state after unavailable proofs"
+    );
+    ensure!(
+        storage
+            .block_handle_storage()
+            .load_handle(&target.id())
+            .is_none(),
+        "unavailable proof was persisted"
+    );
+    ensure!(
+        loopback.telemetry.anchor_requests.load(Ordering::Acquire) >= 3,
+        "key block IDs were not retried"
+    );
     Ok(())
 }
 
@@ -398,14 +588,14 @@ async fn next_masterchain_proof_rejects_old_validator_set_after_key_block() -> R
     let temp = tempfile::tempdir()?;
     let storage = open_storage(temp.path()).await?;
     let zero_id = zerostate.id.as_block_id();
-    let (zero_handle, _) = storage.block_handle_storage().create_or_load_handle(
-        &zero_id,
-        NewBlockMeta {
-            is_key_block: true,
-            gen_utime: zerostate.gen_utime,
-            ref_by_mc_seqno: 0,
-        },
-    );
+    let (zero_handle, _) =
+        storage
+            .block_handle_storage()
+            .create_or_load_handle(&zero_id, NewBlockMeta {
+                is_key_block: true,
+                gen_utime: zerostate.gen_utime,
+                ref_by_mc_seqno: 0,
+            });
     storage
         .shard_state_storage()
         .store_state_ignore_cache(&zero_handle, &zerostate.state, Default::default())
@@ -451,11 +641,184 @@ async fn next_masterchain_proof_rejects_old_validator_set_after_key_block() -> R
             store_on_success: true,
         })
         .await;
-    ensure!(result.is_err(), "node admitted old-set masterchain proof after a key block");
     ensure!(
-        storage.block_handle_storage().load_handle(forged_block.id()).is_none(),
+        result.is_err(),
+        "node admitted old-set masterchain proof after a key block"
+    );
+    ensure!(
+        storage
+            .block_handle_storage()
+            .load_handle(forged_block.id())
+            .is_none(),
         "node persisted the old-set proof"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn masterchain_proof_uses_key_epoch_of_key_and_non_key_predecessors() -> Result<()> {
+    let old_signer = test_key(0x41);
+    let new_signer = test_key(0x42);
+    let third_signer = test_key(0x43);
+    let zerostate = make_zerostate(DOMAIN_A, &old_signer)?;
+    let mut rotated_config = zerostate.config.clone();
+    rotated_config.set::<ConfigParam34>(&one_validator_set(&new_signer))?;
+    let mut twice_rotated_config = rotated_config.clone();
+    twice_rotated_config.set::<ConfigParam34>(&one_validator_set(&third_signer))?;
+    let key = make_proof(
+        DOMAIN_A,
+        1,
+        &zerostate.id.as_block_id(),
+        0,
+        zerostate.gen_utime + 1,
+        &zerostate.config,
+        &old_signer,
+        true,
+        Some(&rotated_config),
+    )?;
+    let first = make_proof(
+        DOMAIN_A,
+        2,
+        &key.id(),
+        1,
+        zerostate.gen_utime + 2,
+        &rotated_config,
+        &new_signer,
+        false,
+        None,
+    )?;
+    let second = make_proof(
+        DOMAIN_A,
+        3,
+        &first.id(),
+        1,
+        zerostate.gen_utime + 3,
+        &rotated_config,
+        &new_signer,
+        false,
+        None,
+    )?;
+    let old_epoch = make_proof(
+        DOMAIN_A,
+        3,
+        &first.id(),
+        0,
+        zerostate.gen_utime + 3,
+        &zerostate.config,
+        &old_signer,
+        false,
+        None,
+    )?;
+    let second_key = make_proof(
+        DOMAIN_A,
+        4,
+        &second.id(),
+        1,
+        zerostate.gen_utime + 4,
+        &rotated_config,
+        &new_signer,
+        true,
+        Some(&twice_rotated_config),
+    )?;
+    let after_second_key = make_proof(
+        DOMAIN_A,
+        5,
+        &second_key.id(),
+        4,
+        zerostate.gen_utime + 5,
+        &twice_rotated_config,
+        &third_signer,
+        false,
+        None,
+    )?;
+
+    let temp = tempfile::tempdir()?;
+    let storage = open_storage(temp.path()).await?;
+    let zero_id = zerostate.id.as_block_id();
+    let (zero_handle, _) =
+        storage
+            .block_handle_storage()
+            .create_or_load_handle(&zero_id, NewBlockMeta {
+                is_key_block: true,
+                gen_utime: zerostate.gen_utime,
+                ref_by_mc_seqno: 0,
+            });
+    storage
+        .shard_state_storage()
+        .store_state_ignore_cache(&zero_handle, &zerostate.state, Default::default())
+        .await?;
+    let key_data = BlockStuff::deserialize_checked(&key.id(), &key.block_bytes)?;
+    storage
+        .block_storage()
+        .store_block_data(
+            &key_data,
+            &ArchiveData::New(key.block_bytes.clone()),
+            NewBlockMeta {
+                is_key_block: true,
+                gen_utime: zerostate.gen_utime + 1,
+                ref_by_mc_seqno: 1,
+            },
+        )
+        .await?;
+    storage
+        .block_storage()
+        .store_block_proof(
+            &WithArchiveData::new(key.proof.clone(), key.bytes.clone()),
+            MaybeExistingHandle::New(NewBlockMeta {
+                is_key_block: true,
+                gen_utime: zerostate.gen_utime + 1,
+                ref_by_mc_seqno: 1,
+            }),
+        )
+        .await?;
+
+    for fixture in [&first, &second] {
+        check_fixture_proof(&storage, fixture, true)
+            .await
+            .with_context(|| format!("valid successor {} was rejected", fixture.id()))?;
+    }
+    ensure!(
+        check_fixture_proof(&storage, &old_epoch, true)
+            .await
+            .is_err(),
+        "old validator set was accepted after a non-key predecessor"
+    );
+    ensure!(
+        storage
+            .block_handle_storage()
+            .load_handle(&old_epoch.id())
+            .is_none(),
+        "old-set successor was persisted"
+    );
+    for fixture in [&second_key, &after_second_key] {
+        check_fixture_proof(&storage, fixture, true)
+            .await
+            .with_context(|| format!("valid successor {} was rejected", fixture.id()))?;
+    }
+    Ok(())
+}
+
+async fn check_fixture_proof(
+    storage: &CoreStorage,
+    fixture: &ProofFixture,
+    store_on_success: bool,
+) -> Result<()> {
+    let id = fixture.id();
+    let block = BlockStuff::deserialize_checked(&id, &fixture.block_bytes)?;
+    let proof = WithArchiveData::new(fixture.proof.clone(), fixture.bytes.clone());
+    let diff = WithArchiveData::new(
+        QueueDiffStuff::deserialize(&id, &fixture.queue_diff_bytes)?,
+        fixture.queue_diff_bytes.clone(),
+    );
+    ProofChecker::new(storage.clone())
+        .check_proof(CheckProof {
+            mc_block_id: block.id(),
+            block: &block,
+            proof: &proof,
+            queue_diff: &diff,
+            store_on_success,
+        })
+        .await?;
     Ok(())
 }
 
@@ -474,12 +837,9 @@ async fn p8_c021_different_domain_same_effective_authority_baseline() -> Result<
     )?;
     let component_result = target_b.proof.check_with_master_state(&state_a.state);
 
-    let result = run_boot_case(
-        "b-domain-same-authority",
-        state_a,
-        target_b.clone(),
-        vec![target_b.bytes.clone()],
-    )
+    let result = run_boot_case("b-domain-same-authority", state_a, target_b.clone(), vec![
+        target_b.bytes.clone(),
+    ])
     .await?;
 
     ensure!(
@@ -557,12 +917,10 @@ async fn p8_c021_signature_envelope_negative_controls() -> Result<()> {
             "{name} direct proof-check negative control was accepted",
         );
 
-        let result = run_boot_case(
-            name,
-            state_a,
-            target.clone(),
-            vec![invalid, target.bytes.clone()],
-        )
+        let result = run_boot_case(name, state_a, target.clone(), vec![
+            invalid,
+            target.bytes.clone(),
+        ])
         .await?;
         ensure!(result.boot_result.is_ok(), "{name} recovery boot failed");
         assert_persisted_after_recovery(&result, 2)
@@ -906,6 +1264,27 @@ async fn make_loopback_rpc(
     target_proofs: Arc<[Bytes]>,
     sentinel_proof: Bytes,
 ) -> Result<LoopbackRpc> {
+    make_loopback_rpc_with_ids(
+        overlay_id,
+        requested_anchor,
+        target,
+        sentinel,
+        target_proofs,
+        sentinel_proof,
+        None,
+    )
+    .await
+}
+
+async fn make_loopback_rpc_with_ids(
+    overlay_id: OverlayId,
+    requested_anchor: BlockId,
+    target: BlockId,
+    sentinel: BlockId,
+    target_proofs: Arc<[Bytes]>,
+    sentinel_proof: Bytes,
+    override_ids: Option<Arc<[BlockId]>>,
+) -> Result<LoopbackRpc> {
     let telemetry = Arc::new(WireTelemetry::default());
     let service = AdversarialKeyIdService {
         requested_anchor,
@@ -913,6 +1292,7 @@ async fn make_loopback_rpc(
         sentinel,
         target_proofs,
         sentinel_proof,
+        override_ids,
         telemetry: telemetry.clone(),
     };
 
@@ -1109,8 +1489,8 @@ fn make_proof(
         })?),
         ..Default::default()
     };
-    let queue_diff = QueueDiffStuff::builder(ShardIdent::MASTERCHAIN, seqno, &HashBytes::ZERO)
-        .serialize();
+    let queue_diff =
+        QueueDiffStuff::builder(ShardIdent::MASTERCHAIN, seqno, &HashBytes::ZERO).serialize();
     let queue_diff_hash = *queue_diff.hash();
     let block = Block {
         global_id,
