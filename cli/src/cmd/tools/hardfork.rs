@@ -93,6 +93,10 @@ impl Cmd {
             };
 
             let mut shard_states = HashMap::new();
+            let mut recomputed_balance = state
+                .as_ref()
+                .total_balance
+                .checked_add(&state.as_ref().total_validator_fees)?;
             for entry in state.shards()?.latest_blocks() {
                 let block_id = entry?;
                 let state = storage
@@ -100,8 +104,19 @@ impl Cmd {
                     .load_state(self.mc_seqno, &block_id)
                     .await?;
 
+                recomputed_balance.try_add_assign(&state.as_ref().total_balance)?;
+                recomputed_balance.try_add_assign(&state.as_ref().total_validator_fees)?;
+
                 let hashes = handler.save_sc_state(&mc_block_id, state).await?;
                 shard_states.insert(block_id.shard, hashes);
+            }
+
+            let preserved_balance = &state.state_extra()?.global_balance;
+            if let Ok(gap) = preserved_balance.checked_sub(&recomputed_balance) {
+                tracing::info!(?gap, "hardfork global balance above recomputed state balances");
+            } else {
+                let gap = recomputed_balance.checked_sub(preserved_balance)?;
+                tracing::warn!(?gap, "hardfork recomputed state balances above global balance");
             }
 
             let hashes = handler.save_mc_state(&state, &shard_states).await?;
@@ -194,7 +209,7 @@ impl ShardStateHandler {
             after_key_block: true,
             last_key_block: None,
             block_create_stats: None,
-            global_balance: ssu.total_balance.clone(),
+            global_balance: custom.global_balance,
         })?);
 
         let root = CellBuilder::build_from(ssu)?;
@@ -313,4 +328,77 @@ impl ShardStateHandler {
 struct NewHashes {
     root_hash: HashBytes,
     file_hash: HashBytes,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use tycho_block_util::state::MinRefMcStateTracker;
+    use tycho_types::num::Tokens;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn hardfork_preserves_global_balance_in_saved_master_state() -> Result<()> {
+        let (storage, _db_dir) = tycho_collator::test_utils::prepare_test_storage().await?;
+        let block_id =
+            BlockId::from_str(include_str!("../../../../test/data/first_block_id.txt").trim())?;
+        let original = storage
+            .shard_state_storage()
+            .load_state(block_id.seqno, &block_id)
+            .await?;
+        let mut state = original.root_cell().parse::<ShardStateUnsplit>()?;
+        let mut extra = state.load_custom()?.context("missing master state extra")?;
+        extra.global_balance.tokens += Tokens::new(10_000);
+        let expected_balance = extra.global_balance.clone();
+        assert_ne!(expected_balance, state.total_balance);
+
+        let shard_hashes = extra
+            .shards
+            .iter()
+            .map(|entry| {
+                let (shard, descr) = entry?;
+                Ok((
+                    shard,
+                    NewHashes {
+                        root_hash: descr.root_hash,
+                        file_hash: descr.file_hash,
+                    },
+                ))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
+        state.custom = Some(Lazy::new(&extra)?);
+        let root = CellBuilder::build_from(&state)?;
+        let modified_id = BlockId {
+            root_hash: *root.repr_hash(),
+            ..block_id
+        };
+        let source = ShardStateStuff::from_root(
+            &modified_id,
+            root,
+            MinRefMcStateTracker::new().insert_seqno(0),
+        )?;
+
+        let output_dir = tempfile::tempdir()?;
+        let handler = ShardStateHandler {
+            global_id: None,
+            gen_utime: source.get_gen_chain_time() + 1,
+            storage,
+            output_path: Dir::new(output_dir.path().to_path_buf())?,
+        };
+        let hashes = handler.save_mc_state(&source, &shard_hashes).await?;
+        let saved_id = BlockId {
+            root_hash: hashes.root_hash,
+            file_hash: HashBytes::ZERO,
+            ..block_id
+        };
+        let saved = handler
+            .storage
+            .shard_state_storage()
+            .load_state(block_id.seqno, &saved_id)
+            .await?;
+        assert_eq!(saved.state_extra()?.global_balance, expected_balance);
+        Ok(())
+    }
 }
