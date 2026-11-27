@@ -651,8 +651,8 @@ fn make_default_params() -> Result<BlockchainConfigParams> {
 
     // Param 10
     params.set_critical_params(&[
-        0, 1, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 28, 29, 31,
-        32, 34, 36, 43, 666,
+        0, 1, 2, 3, 5, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        28, 29, 31, 32, 33, 34, 35, 36, 37, 38, 43, 50, 666,
     ])?;
 
     // Param 11
@@ -1816,7 +1816,8 @@ mod tests {
     fn genesis_rejects_elector_gas_envelope_overrun() {
         let mut config = ZerostateConfig::default();
         let critical = config.params.get::<ConfigParam10>().unwrap().unwrap();
-        for param in [8, 11, 18, 19, 20, 21, 22, 23, 24, 25, 28, 29, 31, 43, 666] {
+        for param in [2, 3, 5, 7, 8, 11, 18, 19, 20, 21, 22, 23, 24, 25,
+            28, 29, 31, 33, 35, 37, 38, 43, 50, 666] {
             assert!(critical.get(param).unwrap().is_some(), "missing critical param {param}");
         }
         assert!(config

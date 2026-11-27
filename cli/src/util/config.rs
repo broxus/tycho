@@ -26,7 +26,7 @@ impl ConfigContract<'_> {
     pub const fn is_special_critical_param(param_idx: i32) -> bool {
         matches!(
             param_idx,
-            Self::PARAM_IDX_OWN_PUBKEY | Self::PARAM_IDX_CONFIG_CODE | Self::PARAM_IDX_ELECTOR_CODE
+            Self::PARAM_IDX_OWN_PUBKEY | Self::PARAM_IDX_CONFIG_CODE | Self::PARAM_IDX_ELECTOR_CODE | 11
         )
     }
 
@@ -221,6 +221,7 @@ mod tests {
             ConfigContract::PARAM_IDX_OWN_PUBKEY,
             ConfigContract::PARAM_IDX_CONFIG_CODE,
             ConfigContract::PARAM_IDX_ELECTOR_CODE,
+            11,
         ] {
             assert!(ConfigContract::is_special_critical_param(param_idx));
         }
