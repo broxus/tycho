@@ -464,6 +464,14 @@ pub fn check_with_prev_key_block_proof(
         "given previous key block is not a masterchain block (id: {key_block_id})",
     );
 
+    let (prev_key_block, _) = prev_key_block_proof.virtualize_block()?;
+    anyhow::ensure!(
+        virt_block.global_id == prev_key_block.global_id,
+        "proof global id mismatch with previous key block (found: {}, expected: {})",
+        virt_block.global_id,
+        prev_key_block.global_id,
+    );
+
     let prev_key_block_seqno = virt_block_info.prev_key_block_seqno;
     anyhow::ensure!(
         key_block_id.seqno == prev_key_block_seqno,
@@ -493,6 +501,13 @@ pub fn check_with_master_state(
     virt_block: &Block,
     virt_block_info: &BlockInfo,
 ) -> Result<()> {
+    anyhow::ensure!(
+        virt_block.global_id == master_state.state().global_id,
+        "proof global id mismatch with master state (found: {}, expected: {})",
+        virt_block.global_id,
+        master_state.state().global_id,
+    );
+
     if virt_block_info.key_block {
         pre_check_key_block_proof(virt_block)?;
     } else {
