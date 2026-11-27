@@ -558,6 +558,29 @@ impl ProofChecker {
 
         if is_masterchain {
             let block_handles = self.storage.block_handle_storage();
+            let (prev_block_id, other_prev_block_id) = block.construct_prev_id()?;
+            anyhow::ensure!(other_prev_block_id.is_none(), "masterchain block has two predecessors");
+            if let Some(prev_handle) = block_handles.load_handle(&prev_block_id) {
+                let prev_info = if prev_handle.has_data() {
+                    Some(block_storage.load_block_data(&prev_handle).await?.load_info()?.clone())
+                } else if prev_handle.has_proof() {
+                    Some(block_storage.load_block_proof(&prev_handle).await?.pre_check_block_proof()?.1)
+                } else {
+                    None
+                };
+                if let Some(prev_info) = prev_info {
+                    let expected_key_block_seqno = if prev_info.key_block {
+                        prev_block_id.seqno
+                    } else {
+                        prev_info.prev_key_block_seqno
+                    };
+                    anyhow::ensure!(
+                        virt_block_info.prev_key_block_seqno == expected_key_block_seqno,
+                        "previous key block mismatch (expected seqno: {expected_key_block_seqno}, got: {})",
+                        virt_block_info.prev_key_block_seqno,
+                    );
+                }
+            }
             let handle = block_handles
                 .load_key_block_handle(virt_block_info.prev_key_block_seqno)
                 .ok_or_else(|| {

@@ -23,15 +23,19 @@ use bytes::Bytes;
 use futures_util::future::{Ready, ready};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use tycho_block_util::block::{AlwaysInclude, BlockProofStuff};
+use tycho_block_util::archive::{ArchiveData, WithArchiveData};
+use tycho_block_util::block::{AlwaysInclude, BlockProofStuff, BlockStuff};
+use tycho_block_util::queue::QueueDiffStuff;
 use tycho_block_util::state::{MinRefMcStateTracker, ShardStateStuff};
-use tycho_core::block_strider::{ColdBootType, FileZerostateProvider, Starter, StarterConfig};
+use tycho_core::block_strider::{
+    CheckProof, ColdBootType, FileZerostateProvider, ProofChecker, Starter, StarterConfig,
+};
 use tycho_core::blockchain_rpc::BlockchainRpcClient;
 use tycho_core::global_config::ZerostateId;
 use tycho_core::overlay_client::{Neighbour, PublicOverlayClient, PublicOverlayClientConfig};
 use tycho_core::proto::blockchain::{KeyBlockIds, KeyBlockProof, rpc};
 use tycho_core::proto::overlay as proto_overlay;
-use tycho_core::storage::{CoreStorage, CoreStorageConfig};
+use tycho_core::storage::{CoreStorage, CoreStorageConfig, MaybeExistingHandle, NewBlockMeta};
 use tycho_crypto::ed25519::{KeyPair, SecretKey};
 use tycho_network::{
     Network, OverlayId, OverlayService, PublicOverlay, Response, Router, Service, ServiceRequest,
@@ -71,6 +75,8 @@ struct StateFixture {
 struct ProofFixture {
     proof: BlockProofStuff,
     bytes: Bytes,
+    block_bytes: Bytes,
+    queue_diff_bytes: Bytes,
 }
 
 impl ProofFixture {
@@ -235,6 +241,7 @@ async fn cold_boot_rejects_non_key_block_in_key_id_response() -> Result<()> {
         &zerostate.config,
         &signer,
         false,
+        None,
     )?;
     ensure!(
         !ordinary.proof.pre_check_block_proof()?.1.key_block,
@@ -340,6 +347,115 @@ async fn cold_boot_stops_retrying_repeated_unavailable_proof() -> Result<()> {
     ensure!(result.boot_result.is_ok(), "cold boot failed after bounded retries");
     ensure!(!result.after.target_has_proof, "unavailable proof was persisted");
     ensure!(result.anchors.len() == 3, "invalid key ID batches were not bounded");
+    Ok(())
+}
+
+#[tokio::test]
+async fn next_masterchain_proof_rejects_old_validator_set_after_key_block() -> Result<()> {
+    let old_signer = test_key(0x41);
+    let new_signer = test_key(0x42);
+    let zerostate = make_zerostate(DOMAIN_A, &old_signer)?;
+    let mut rotated_config = zerostate.config.clone();
+    rotated_config.set::<ConfigParam34>(&one_validator_set(&new_signer))?;
+    let key_block = make_proof(
+        DOMAIN_A,
+        1,
+        &zerostate.id.as_block_id(),
+        0,
+        zerostate.gen_utime + 1,
+        &zerostate.config,
+        &old_signer,
+        true,
+        Some(&rotated_config),
+    )?;
+    key_block
+        .proof
+        .check_with_master_state(&zerostate.state)
+        .context("key block signed by old validators failed preflight")?;
+    let forged = make_proof(
+        DOMAIN_A,
+        2,
+        &key_block.id(),
+        0,
+        zerostate.gen_utime + 2,
+        &zerostate.config,
+        &old_signer,
+        false,
+        None,
+    )?;
+    forged
+        .proof
+        .check_with_master_state(&zerostate.state)
+        .context("old-set proof did not pass its claimed genesis anchor")?;
+    ensure!(
+        forged
+            .proof
+            .check_with_prev_key_block_proof(&key_block.proof)
+            .is_err(),
+        "old-set proof unexpectedly passed the new validator set"
+    );
+
+    let temp = tempfile::tempdir()?;
+    let storage = open_storage(temp.path()).await?;
+    let zero_id = zerostate.id.as_block_id();
+    let (zero_handle, _) = storage.block_handle_storage().create_or_load_handle(
+        &zero_id,
+        NewBlockMeta {
+            is_key_block: true,
+            gen_utime: zerostate.gen_utime,
+            ref_by_mc_seqno: 0,
+        },
+    );
+    storage
+        .shard_state_storage()
+        .store_state_ignore_cache(&zero_handle, &zerostate.state, Default::default())
+        .await?;
+    let key_block_data = BlockStuff::deserialize_checked(&key_block.id(), &key_block.block_bytes)?;
+    storage
+        .block_storage()
+        .store_block_data(
+            &key_block_data,
+            &ArchiveData::New(key_block.block_bytes.clone()),
+            NewBlockMeta {
+                is_key_block: true,
+                gen_utime: zerostate.gen_utime + 1,
+                ref_by_mc_seqno: 1,
+            },
+        )
+        .await?;
+    storage
+        .block_storage()
+        .store_block_proof(
+            &WithArchiveData::new(key_block.proof, key_block.bytes),
+            MaybeExistingHandle::New(NewBlockMeta {
+                is_key_block: true,
+                gen_utime: zerostate.gen_utime + 1,
+                ref_by_mc_seqno: 1,
+            }),
+        )
+        .await?;
+
+    let forged_id = forged.id();
+    let forged_block = BlockStuff::deserialize_checked(&forged_id, &forged.block_bytes)?;
+    let forged_proof = WithArchiveData::new(forged.proof, forged.bytes);
+    let forged_diff = WithArchiveData::new(
+        QueueDiffStuff::deserialize(&forged_id, &forged.queue_diff_bytes)?,
+        forged.queue_diff_bytes,
+    );
+    let result = ProofChecker::new(storage.clone())
+        .check_proof(CheckProof {
+            mc_block_id: forged_block.id(),
+            block: &forged_block,
+            proof: &forged_proof,
+            queue_diff: &forged_diff,
+            store_on_success: true,
+        })
+        .await;
+    ensure!(result.is_err(), "node admitted old-set masterchain proof after a key block");
+    ensure!(
+        storage.block_handle_storage().load_handle(forged_block.id()).is_none(),
+        "node persisted the old-set proof"
+    );
     Ok(())
 }
 
@@ -946,6 +1062,7 @@ fn make_key_proof(
         config,
         signer,
         true,
+        None,
     )
 }
 
@@ -958,6 +1075,7 @@ fn make_proof(
     config: &tycho_types::models::BlockchainConfig,
     signer: &KeyPair,
     key_block: bool,
+    next_config: Option<&tycho_types::models::BlockchainConfig>,
 ) -> Result<ProofFixture> {
     let mut proof_config = config.clone();
     proof_config.set_global_id(global_id)?;
@@ -986,18 +1104,21 @@ fn make_proof(
     });
     let extra = BlockExtra {
         custom: Some(Lazy::new(&McBlockExtra {
-            config: Some(proof_config),
+            config: Some(next_config.cloned().unwrap_or(proof_config)),
             ..Default::default()
         })?),
         ..Default::default()
     };
+    let queue_diff = QueueDiffStuff::builder(ShardIdent::MASTERCHAIN, seqno, &HashBytes::ZERO)
+        .serialize();
+    let queue_diff_hash = *queue_diff.hash();
     let block = Block {
         global_id,
         info: Lazy::new(&info)?,
         value_flow: Lazy::new(&ValueFlow::default())?,
         state_update: Lazy::new(&MerkleUpdate::default())?,
         out_msg_queue_updates: OutMsgQueueUpdates {
-            diff_hash: Default::default(),
+            diff_hash: queue_diff_hash,
             tail_len: 0,
         },
         extra: Lazy::new(&extra)?,
@@ -1010,6 +1131,7 @@ fn make_proof(
         root_hash: *root.repr_hash(),
         file_hash: Boc::file_hash_blake(&block_boc),
     };
+    let queue_diff_bytes = Bytes::from(queue_diff.build(&id).as_new_archive_data()?.to_vec());
     let merkle = MerkleProofBuilder::new(root.as_ref(), AlwaysInclude).build()?;
     let mut signatures = Dict::new();
     signatures.set(0u16, block_signature(signer, &id))?;
@@ -1029,7 +1151,7 @@ fn make_proof(
                 } else {
                     GenesisInfo {
                         start_round: 0,
-                        genesis_millis: (gen_utime as u64) * 1000,
+                        genesis_millis: (FIXTURE_TIME as u64) * 1000,
                     }
                 },
                 prev_shuffle_mc_validators: shuffle,
@@ -1041,7 +1163,12 @@ fn make_proof(
     }));
     let bytes = Bytes::from(BocRepr::encode(proof.proof())?);
     let proof = BlockProofStuff::deserialize(&id, &bytes)?;
-    Ok(ProofFixture { proof, bytes })
+    Ok(ProofFixture {
+        proof,
+        bytes,
+        block_bytes: Bytes::from(block_boc),
+        queue_diff_bytes,
+    })
 }
 
 enum ProofMutation<'a> {
