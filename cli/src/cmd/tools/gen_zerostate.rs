@@ -64,6 +64,7 @@ fn write_default_config(config_path: &PathBuf, force: bool) -> Result<()> {
     config["config_public_key"] = serde_json::Value::String(
         "REPLACE_WITH_VALID_NON_SMALL_ORDER_ED25519_PUBLIC_KEY".into(),
     );
+    config["global_id"] = serde_json::Value::String("REPLACE_WITH_UNIQUE_NONZERO_GLOBAL_ID".into());
     std::fs::write(config_path, serde_json::to_string_pretty(&config)?)?;
     Ok(())
 }
@@ -83,6 +84,11 @@ fn generate_zerostate(
         let de = &mut serde_json::Deserializer::from_str(&data);
         serde_path_to_error::deserialize::<_, ZerostateConfig>(de)?
     };
+
+    anyhow::ensure!(
+        config.global_id != 0,
+        "global_id must be an explicitly chosen nonzero network identifier"
+    );
 
     config
         .prepare_config_params(now)
@@ -1974,11 +1980,33 @@ mod tests {
             value["config_public_key"],
             "REPLACE_WITH_VALID_NON_SMALL_ORDER_ED25519_PUBLIC_KEY"
         );
+        assert_eq!(value["global_id"], "REPLACE_WITH_UNIQUE_NONZERO_GLOBAL_ID");
         assert!(serde_json::from_value::<ZerostateConfig>(value.clone()).is_err());
         let key = ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([0x24; 32]));
         value["config_public_key"] = serde_json::to_value(key)?;
+        value["global_id"] = serde_json::json!(-239);
         let parsed: ZerostateConfig = serde_json::from_value(value)?;
         assert_eq!(parsed.config_public_key, Some(key));
+        assert_eq!(parsed.global_id, -239);
+        Ok(())
+    }
+
+    #[test]
+    fn zerostate_generation_rejects_zero_or_missing_global_id() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("config.json");
+        let output = temp.path().join("zerostate.boc");
+        let mut value = serde_json::to_value(ZerostateConfig::default())?;
+        std::fs::write(&input, serde_json::to_vec(&value)?)?;
+        let error = generate_zerostate(&input, &output, 1, false).unwrap_err();
+        assert!(error.to_string().contains("global_id"), "{error:#}");
+        assert!(!output.exists());
+
+        value.as_object_mut().unwrap().remove("global_id");
+        std::fs::write(&input, serde_json::to_vec(&value)?)?;
+        let error = generate_zerostate(&input, &output, 1, false).unwrap_err();
+        assert!(format!("{error:#}").contains("global_id"), "{error:#}");
+        assert!(!output.exists());
         Ok(())
     }
 
