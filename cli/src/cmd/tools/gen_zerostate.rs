@@ -400,6 +400,9 @@ impl ZerostateConfig {
                         if let AccountState::Active(state) = &state.state {
                             for entry in state.libraries.iter() {
                                 let (hash, lib) = entry?;
+                                if !lib.public {
+                                    continue;
+                                }
                                 let (prev_root, publishers) = libraries
                                     .entry(hash)
                                     .or_insert_with(|| (lib.root.clone(), Default::default()));
@@ -1069,6 +1072,363 @@ mod tests {
         let value = serde_json::to_value(&config).unwrap();
         let decoded: ZerostateConfig = serde_json::from_value(value).unwrap();
         assert_eq!(decoded.config_public_key, Some(public_key));
+    }
+
+    #[test]
+    fn zerostate_exports_only_public_account_libraries() {
+        const NOW: u32 = 1_700_000_000;
+
+        let public_key = ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
+        let mut config = ZerostateConfig::default();
+        config.config_public_key = Some(public_key);
+        config.minter_public_key = Some(public_key);
+        config.validators = vec![public_key];
+        config.prepare_config_params(NOW).unwrap();
+        config.add_required_accounts().unwrap();
+
+        let minter_address = config.params.get::<ConfigParam2>().unwrap().unwrap();
+        let minter = config
+            .accounts
+            .get(&minter_address)
+            .unwrap()
+            .0
+            .as_ref()
+            .unwrap();
+        let AccountState::Active(minter_state) = &minter.state else {
+            panic!("generated minter account is not active");
+        };
+
+        let mut public_libraries = Vec::new();
+        let mut private_libraries = Vec::new();
+        for entry in minter_state.libraries.iter() {
+            let (hash, lib) = entry.unwrap();
+            if lib.public {
+                public_libraries.push(hash);
+            } else {
+                private_libraries.push(hash);
+            }
+        }
+        assert!(!public_libraries.is_empty());
+        assert!(!private_libraries.is_empty());
+
+        let state = config.build_masterchain_state(NOW).unwrap();
+        for hash in &public_libraries {
+            let lib = state
+                .libraries
+                .get(hash)
+                .unwrap()
+                .expect("public account library is missing from the global dictionary");
+            assert_eq!(lib.publishers.get(&minter_address).unwrap(), Some(()));
+        }
+        for hash in &private_libraries {
+            assert!(state.libraries.get(hash).unwrap().is_none());
+        }
+
+        let accounts = state.load_accounts().unwrap();
+        let (_, minter) = accounts.get(&minter_address).unwrap().unwrap();
+        let minter = minter.load_account().unwrap().unwrap();
+        let AccountState::Active(minter_state) = minter.state else {
+            panic!("stored minter account is not active");
+        };
+        for hash in public_libraries.iter().chain(&private_libraries) {
+            assert!(minter_state.libraries.get(hash).unwrap().is_some());
+        }
+    }
+    // Neighboring regression coverage for the existing tests module.
+    // Uses only dependencies already present in tycho-cli; no assembler needed.
+    const D03_NOW: u32 = 1_700_000_000;
+
+    fn d03_dict(entries: &[(Cell, bool)]) -> Dict<HashBytes, SimpleLib> {
+        let mut libraries = Dict::new();
+        for (root, public) in entries {
+            libraries
+                .set(
+                    *root.repr_hash(),
+                    SimpleLib {
+                        public: *public,
+                        root: root.clone(),
+                    },
+                )
+                .unwrap();
+        }
+        libraries
+    }
+
+    fn d03_account(
+        address: HashBytes,
+        libraries: Dict<HashBytes, SimpleLib>,
+        code: Cell,
+    ) -> Account {
+        Account {
+            address: StdAddr::new(-1, address).into(),
+            storage_stat: Default::default(),
+            last_trans_lt: 0,
+            balance: CurrencyCollection::ZERO,
+            state: AccountState::Active(StateInit {
+                code: Some(code),
+                libraries,
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn d03_config(holders: &[(HashBytes, Dict<HashBytes, SimpleLib>)]) -> ZerostateConfig {
+        let key = ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
+        let mut config = ZerostateConfig::default();
+        config.config_public_key = Some(key);
+        config.validators = vec![key];
+        config.prepare_config_params(D03_NOW).unwrap();
+
+        // A custom minter with no libraries isolates the registry fixture. This
+        // is a constructor fixture, not an operational minter replacement.
+        let minter = config.params.get::<ConfigParam2>().unwrap().unwrap();
+        assert!(config
+            .accounts
+            .insert(
+                minter,
+                d03_account(minter, Dict::new(), Cell::empty_cell()).into(),
+            )
+            .is_none());
+        config.add_required_accounts().unwrap();
+        for (address, libraries) in holders {
+            assert!(config
+                .accounts
+                .insert(
+                    *address,
+                    d03_account(*address, libraries.clone(), Cell::empty_cell()).into(),
+                )
+                .is_none());
+        }
+        config
+    }
+
+    fn d03_roundtrip(config: ZerostateConfig) -> ShardStateUnsplit {
+        let state = config.build_masterchain_state(D03_NOW).unwrap();
+        let root = CellBuilder::build_from(&state).unwrap();
+        BocRepr::decode::<ShardStateUnsplit, _>(Boc::encode(&root)).unwrap()
+    }
+
+    fn d03_load_account(state: &ShardStateUnsplit, address: &HashBytes) -> Account {
+        let accounts = state.load_accounts().unwrap();
+        let (_, account) = accounts.get(address).unwrap().unwrap();
+        account.load_account().unwrap().unwrap()
+    }
+
+    fn d03_assert_local(
+        state: &ShardStateUnsplit,
+        address: &HashBytes,
+        expected: &Dict<HashBytes, SimpleLib>,
+    ) {
+        let account = d03_load_account(state, address);
+        let AccountState::Active(local) = account.state else {
+            panic!("fixture account is not active");
+        };
+        let actual = local
+            .libraries
+            .iter()
+            .map(|entry| entry.unwrap())
+            .collect::<Vec<_>>();
+        let expected = expected
+            .iter()
+            .map(|entry| entry.unwrap())
+            .collect::<Vec<_>>();
+        // Full SimpleLib equality covers flags, roots, missing and extra keys.
+        assert_eq!(actual, expected);
+    }
+
+    fn d03_assert_global(state: &ShardStateUnsplit, expected: &[(Cell, Vec<HashBytes>)]) {
+        let actual_keys = state
+            .libraries
+            .keys()
+            .map(|entry| entry.unwrap())
+            .collect::<Vec<_>>();
+        let mut expected_keys = expected
+            .iter()
+            .map(|(root, _)| *root.repr_hash())
+            .collect::<Vec<_>>();
+        expected_keys.sort_unstable();
+        assert_eq!(actual_keys, expected_keys);
+        for (root, publishers) in expected {
+            let descriptor = state.libraries.get(root.repr_hash()).unwrap().unwrap();
+            assert_eq!(descriptor.lib, *root);
+            let actual = descriptor
+                .publishers
+                .keys()
+                .map(|entry| entry.unwrap())
+                .collect::<Vec<_>>();
+            let mut expected = publishers.clone();
+            expected.sort_unstable();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn zerostate_shared_public_root_has_all_and_only_public_publishers() {
+        let a = HashBytes([0x11; 32]);
+        let b = HashBytes([0x22; 32]);
+        let public_root = Cell::empty_cell();
+        let mut builder = CellBuilder::new();
+        builder.store_u8(0x42).unwrap();
+        let private_root = builder.build().unwrap();
+        let a_libs = d03_dict(&[(public_root.clone(), true), (private_root.clone(), false)]);
+        let b_libs = a_libs.clone();
+        // Deliberately supply descending addresses. Publisher equality must not
+        // depend on FastHashMap iteration or holder insertion order.
+        let state = d03_roundtrip(d03_config(&[(b, b_libs.clone()), (a, a_libs.clone())]));
+        d03_assert_global(&state, &[(public_root, vec![a, b])]);
+        d03_assert_local(&state, &a, &a_libs);
+        d03_assert_local(&state, &b, &b_libs);
+        assert!(state
+            .libraries
+            .get(private_root.repr_hash())
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn zerostate_private_holders_do_not_join_another_holders_publication() {
+        let a = HashBytes([0x11; 32]);
+        let b = HashBytes([0x22; 32]);
+        let c = HashBytes([0x44; 32]);
+        let root = Cell::empty_cell();
+        let private = d03_dict(&[(root.clone(), false)]);
+        let public = d03_dict(&[(root.clone(), true)]);
+        let state = d03_roundtrip(d03_config(&[
+            (a, private.clone()),
+            (b, public.clone()),
+            (c, private.clone()),
+        ]));
+        d03_assert_global(&state, &[(root, vec![b])]);
+        d03_assert_local(&state, &a, &private);
+        d03_assert_local(&state, &b, &public);
+        d03_assert_local(&state, &c, &private);
+    }
+
+    #[test]
+    fn zerostate_all_private_holders_leave_the_global_dictionary_empty() {
+        let a = HashBytes([0x11; 32]);
+        let b = HashBytes([0x22; 32]);
+        let libraries = d03_dict(&[(Cell::empty_cell(), false)]);
+        let state = d03_roundtrip(d03_config(&[
+            (a, libraries.clone()),
+            (b, libraries.clone()),
+        ]));
+        d03_assert_global(&state, &[]);
+        d03_assert_local(&state, &a, &libraries);
+        d03_assert_local(&state, &b, &libraries);
+    }
+
+    #[test]
+    fn zerostate_embedded_minter_preserves_exact_library_entries() {
+        let key = ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
+        let mut config = ZerostateConfig::default();
+        config.config_public_key = Some(key);
+        config.minter_public_key = Some(key);
+        config.validators = vec![key];
+        config.prepare_config_params(D03_NOW).unwrap();
+        config.add_required_accounts().unwrap();
+        let address = config.params.get::<ConfigParam2>().unwrap().unwrap();
+        let account = config.accounts.get(&address).unwrap().0.as_ref().unwrap();
+        let AccountState::Active(local) = &account.state else {
+            panic!("minter is not active");
+        };
+        let expected = local.libraries.clone();
+        let entries = expected
+            .iter()
+            .map(|entry| entry.unwrap())
+            .collect::<Vec<_>>();
+        assert!(entries.iter().any(|(_, lib)| lib.public));
+        assert!(entries.iter().any(|(_, lib)| !lib.public));
+        let globals = entries
+            .into_iter()
+            .filter(|(_, lib)| lib.public)
+            .map(|(_, lib)| (lib.root, vec![address]))
+            .collect::<Vec<_>>();
+        let state = d03_roundtrip(config);
+        d03_assert_global(&state, &globals);
+        d03_assert_local(&state, &address, &expected);
+    }
+
+    fn d03_run_account_vm(
+        account: &Account,
+        globals: &Dict<HashBytes, LibDescr>,
+    ) -> (i32, Option<HashBytes>) {
+        use tycho_vm::{GasParams, SmcInfoBase, VmState, VmVersion};
+        let AccountState::Active(local) = &account.state else {
+            panic!("VM probe account is not active");
+        };
+        // The executor supplies message-local, account-local, then global
+        // libraries in this order. This probe has no inbound StateInit.
+        let providers = (
+            None::<&Dict<HashBytes, SimpleLib>>,
+            Some(&local.libraries),
+            globals,
+        );
+        let smc_info = SmcInfoBase::new()
+            .with_account_addr(account.address.clone())
+            .with_account_balance(account.balance.clone())
+            .require_ton_v4();
+        let mut vm = VmState::builder()
+            .with_smc_info(smc_info)
+            .with_version(VmVersion::Ton(12))
+            .with_code(local.code.clone().unwrap())
+            .with_libraries(&providers)
+            .with_gas(GasParams::getter())
+            .build();
+        let exit_code = !vm.run();
+        (exit_code, vm.gas.missing_library())
+    }
+
+    #[test]
+    fn zerostate_second_account_vm_resolves_public_but_not_unshared_private_library() {
+        let owner = HashBytes([0x11; 32]);
+        let caller = HashBytes([0x66; 32]);
+        // An ordinary empty code cell terminates through implicit RET. Its
+        // library-reference wrapper forces the real VM library loader path.
+        let root = Cell::empty_cell();
+        let hash = *root.repr_hash();
+        let reference = CellBuilder::build_library(&hash);
+        for public in [false, true] {
+            let libraries = d03_dict(&[(root.clone(), public)]);
+            let mut config = d03_config(&[]);
+            assert!(config
+                .accounts
+                .insert(
+                    owner,
+                    d03_account(owner, libraries.clone(), reference.clone()).into(),
+                )
+                .is_none());
+            assert!(config
+                .accounts
+                .insert(
+                    caller,
+                    d03_account(caller, Dict::new(), reference.clone()).into(),
+                )
+                .is_none());
+            let state = d03_roundtrip(config);
+            let stored_owner = d03_load_account(&state, &owner);
+            let stored_caller = d03_load_account(&state, &caller);
+            assert_ne!(stored_owner.address, stored_caller.address);
+            d03_assert_local(&state, &owner, &libraries);
+            d03_assert_local(&state, &caller, &Dict::new());
+            let expected = if public {
+                vec![(root.clone(), vec![owner])]
+            } else {
+                vec![]
+            };
+            d03_assert_global(&state, &expected);
+            // Local lookup ignores the public flag, so the owner succeeds in
+            // both cases. The caller receives only its own local dictionary.
+            assert_eq!(
+                d03_run_account_vm(&stored_owner, &state.libraries),
+                (0, None)
+            );
+            let expected = if public { (0, None) } else { (9, Some(hash)) };
+            assert_eq!(
+                d03_run_account_vm(&stored_caller, &state.libraries),
+                expected
+            );
+        }
     }
 }
 
