@@ -1099,6 +1099,19 @@ fun processConfigVsetResponse<T>(source: address, queryId: int, success: bool) {
     }
 }
 
+/// A bounced config request has no explicit reject reply. Recover the round
+/// using the opcode and election id retained in the bounced body prefix.
+fun processBouncedVsetUpdate<T>(source: address, bouncedBody: slice) {
+    var body = bouncedBody;
+    if (body.remainingBitsCount() < 128) {
+        return;
+    }
+    body.skipBouncedPrefix();
+    if (body.loadUint(32) == CONFIG_OP_SET_NEXT_VALIDATOR_SET) {
+        processConfigVsetResponse<T>(source, body.loadUint(64), false);
+    }
+}
+
 /// Sends message back to the query source.
 ///
 /// Attaches all remaining message value.

@@ -172,6 +172,34 @@ describe("Elector", () => {
     expect(state?.currentElection?.participants.size).toBe(0);
   });
 
+  it("returns frozen stakes when the config update message bounces", async () => {
+    const validators = [0, 1, 2].map((i) =>
+      ValidatorAccount.makeStub(address(`-1:${`e${i}`.repeat(32)}`))
+    );
+    const stake = toNano(10000);
+    blockchain.now = time(timings.electedFor - timings.electionsBeginBefore + 1);
+    const electionId = await startElection({ blockchain, elector });
+    await sendStakes({ blockchain, elector, stake, validators,
+      electionId, count: 3, crypto });
+    blockchain.now = time(timings.electedFor - timings.electionsEndBefore + 1);
+    await finishElection({ blockchain, elector, electionId });
+
+    await elector.receiveMessage(simpleInternal({
+      src: CONFIG_ADDR, dest: ELECTOR_ADDR, bounced: true,
+      value: toNano(1),
+      body: beginCell().storeUint(0xffffffff, 32)
+        .storeUint(0x4e565354, 32).storeUint(electionId, 64).endCell(),
+    }));
+    const state = await getters(blockchain, elector).getData();
+    assert(state);
+    expect(state.currentElection).toBeNull();
+    expect(state.pastElections.has(electionId)).toBe(false);
+    for (const validator of validators) {
+      expect(state.credits.get(bufferToBigInt(validator.address.hash)))
+        .toBe(stake);
+    }
+  });
+
   it("should run full election cycle", async () => {
     const validators = Array(4)
       .fill(null)
