@@ -195,6 +195,9 @@ pub struct MempoolNodeConfig {
     /// Max simultaneous point search tasks fulfilling download request
     pub max_upload_tasks: NonZeroU8,
 
+    /// Maximum point response bytes per second sent to one peer.
+    pub upload_bytes_per_second: std::num::NonZeroU64,
+
     /// Limits amount of unique points being simultaneously downloaded from all peers.
     pub max_download_tasks: NonZeroU16,
 
@@ -215,6 +218,7 @@ impl Default for MempoolNodeConfig {
             cache_future_broadcasts_rounds: 105,
             max_blocking_tasks: 250.try_into().unwrap(),
             max_upload_tasks: 50.try_into().unwrap(),
+            upload_bytes_per_second: (2 * 1024 * 1024).try_into().unwrap(),
             max_download_tasks: 250.try_into().unwrap(),
             weak_dag_round_links: 7.try_into().unwrap(),
             rayon_threads: 4.try_into().unwrap(),

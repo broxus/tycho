@@ -15,7 +15,7 @@ use crate::intercom::core::download_rate_limit::UploaderLimits;
 use crate::intercom::core::query::request::{
     QueryRequest, QueryRequestMedium, QueryRequestRaw, QueryRequestTag,
 };
-use crate::intercom::core::query::response::QueryResponse;
+use crate::intercom::core::query::response::{DownloadResponse, QueryResponse};
 use crate::intercom::{BroadcastFilter, Downloader, PeerSchedule, Uploader};
 use crate::models::Point;
 use crate::moderator::{JournalNetworkEvent, Moderator};
@@ -177,7 +177,7 @@ impl ResponderInner {
                 tracing::warn!(
                     ?tag,
                     peer_id = display(peer_id.alt()),
-                    "concurrent queries soft limit reached",
+                    "query soft limit reached",
                 );
                 response.set_soft_limited();
                 return None;
@@ -294,8 +294,8 @@ impl ResponderInner {
                 head,
                 round_ctx,
             )),
-            QueryRequest::Download(point_id) => response.download(
-                Uploader::find(
+            QueryRequest::Download(point_id) => {
+                let found = Uploader::find(
                     peer_id,
                     point_id,
                     &state.store,
@@ -303,8 +303,19 @@ impl ResponderInner {
                     head,
                     round_ctx,
                 )
-                .await,
-            ),
+                .await;
+                let found = match found {
+                    DownloadResponse::Defined(bytes)
+                        if !state
+                            .upload_rate_limit
+                            .try_charge_bytes(peer_id, bytes.len()) =>
+                    {
+                        DownloadResponse::TryLater
+                    }
+                    other => other,
+                };
+                response.download(found)
+            }
         })
     }
 }
