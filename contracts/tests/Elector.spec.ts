@@ -381,6 +381,28 @@ describe("Elector", () => {
     });
   });
 
+  it("retries a failed election on the next tick after governance lowers the validator minimum", async () => {
+    const validators = [0, 1].map((i) =>
+      ValidatorAccount.makeStub(address(`-1:${`e${i}`.repeat(32)}`))
+    );
+    blockchain.now = time(timings.electedFor - timings.electionsBeginBefore + 1);
+    const electionId = await startElection({ blockchain, elector });
+    await sendStakes({ blockchain, elector, stake: toNano(10000),
+      validators, electionId, count: 2, crypto });
+    blockchain.now = time(timings.electedFor - timings.electionsEndBefore + 1);
+    await elector.runTickTock("tick");
+    expect((await getters(blockchain, elector).getData())?.currentElection?.failed).toBe(true);
+
+    const config = new ConfigParams(blockchain.config);
+    config.setVsetSize({ maxValidators: 1000, maxMainValidators: 100, minValidators: 2 });
+    blockchain.setConfig(config.toCell());
+    const tx = await elector.runTickTock("tick");
+    const state = await getters(blockchain, elector).getData();
+    expect(state?.currentElection?.finished).toBe(true);
+    expect(state?.pastElections.has(electionId)).toBe(true);
+    expect(tx.outMessages.size).toBe(1);
+  });
+
   it("can be upgraded from old code", async () => {
     const [oldCode] = Cell.fromBoc(
       fs.readFileSync(path.join(__dirname, "../res/old_elector_code.boc"))

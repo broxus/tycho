@@ -283,10 +283,6 @@ fun conductElection<T>(): bool {
         // Insufficient total stake, postpone election.
         return postponeElection();
     }
-    if (election.failed) {
-        // Do not retry failed election until new stakes arrive.
-        return postponeElection();
-    }
     if (election.finished) {
         // Election finished.
         return false;
