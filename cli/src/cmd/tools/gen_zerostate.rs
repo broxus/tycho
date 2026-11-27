@@ -209,6 +209,7 @@ fn check_elector_participant_capacity(
 ) -> Result<ElectionCapacity> {
     const MAX_MEASURED_PARTICIPANTS: u128 = 1095;
     let genesis_supply = state.total_balance.tokens.into_inner();
+    check_genesis_supply(genesis_supply)?;
     let min_stake = params.get_validator_stake_params()?.min_stake.into_inner();
     anyhow::ensure!(min_stake > 0, "min_stake must be positive");
     let max_participants = genesis_supply / min_stake;
@@ -223,6 +224,16 @@ fn check_elector_participant_capacity(
         min_stake,
         max_participants: max_participants as u64,
     })
+}
+
+fn check_genesis_supply(genesis_supply: u128) -> Result<()> {
+    // Admission caps on created amounts and prices rely on this initial supply bound.
+    const MAX_GENESIS_SUPPLY: u128 = 1 << 100;
+    anyhow::ensure!(
+        genesis_supply <= MAX_GENESIS_SUPPLY,
+        "genesis_supply={genesis_supply} exceeds the 2^100 nanotoken admission bound"
+    );
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1990,6 +2001,17 @@ mod tests {
         state.total_balance = CurrencyCollection::new(min_stake * 1096);
         let error = check_elector_participant_capacity(&state, &params).unwrap_err();
         assert!(error.to_string().contains("1096 election participants"), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn genesis_supply_is_bounded_by_admission_invariant() -> Result<()> {
+        assert!(check_genesis_supply(1u128 << 100).is_ok());
+        let mut state = make_shard_state(-239, ShardIdent::MASTERCHAIN, 1);
+        state.total_balance = CurrencyCollection::new((1u128 << 100) + 1);
+        let error = check_elector_participant_capacity(&state, &make_default_params()?)
+            .unwrap_err();
+        assert!(error.to_string().contains("2^100 nanotoken"), "{error:#}");
         Ok(())
     }
 
