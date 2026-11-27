@@ -769,7 +769,13 @@ fun registerVotingProposal(ttl: int, rawContent: cell, isCritical: bool, msgValu
 
     // Compute storage price upfront.
     // FIXME: For some reason the original impl computes a non-unique amount of cells
-    val (_, bits, refs) = content.paramValue!.calculateSizeStrict(1024);
+    var bits = 0;
+    var refs = 0;
+    if (content.paramValue != null) {
+        val (_, valueBits, valueRefs) = content.paramValue!.calculateSizeStrict(1024);
+        bits = valueBits;
+        refs = valueRefs;
+    }
     val pps = config.bitPrice * (bits + 1024) + config.cellPrice * (refs + 2);
     var price = pps * ttl;
 

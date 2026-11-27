@@ -249,6 +249,16 @@ describe("Config P7 governance regression harness", () => {
     expect(listed.get(proposalKey)!.voters).toEqual(new Set([0]));
   });
 
+  it("creates a proposal to remove a non-mandatory config parameter", async () => {
+    const proposal = await createProposal({
+      paramIdx: 101,
+      paramValue: null,
+      isCritical: false,
+    });
+    expect(responseTag(proposal.tx)).toBe(ANSWER_TAG_PROPOSAL_CREATED);
+    expect((await getStoredProposal(proposal.hash))?.content.paramValue).toBeNull();
+  });
+
   const specialProposalCases: Array<{
     name: string;
     paramIdx: number;
@@ -371,7 +381,7 @@ describe("Config P7 governance regression harness", () => {
 
   async function createProposal(args: {
     paramIdx: number;
-    paramValue: Cell;
+    paramValue: Cell | null;
     isCritical: boolean;
   }): Promise<{ hash: Buffer; tx: ConfigTransaction }> {
     const rawContent = beginCell()
