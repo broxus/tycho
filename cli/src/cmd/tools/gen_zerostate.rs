@@ -2560,8 +2560,29 @@ mod tests {
 #[cfg(test)]
 mod launch_flow_test {
     use super::*;
+    use sha2::{Digest, Sha256};
     use tycho_executor::{Executor, ExecutorOutput, ExecutorParams, LoadMessage, ParsedConfig};
     use tycho_types::abi::{AbiValue, AbiVersion, FromAbi, WithAbiType};
+
+    struct GasParticipant {
+        stake: Tokens,
+        factor: u32,
+        key: HashBytes,
+    }
+
+    impl Store for GasParticipant {
+        fn store_into(
+            &self,
+            builder: &mut CellBuilder,
+            context: &dyn CellContext,
+        ) -> std::result::Result<(), tycho_types::error::Error> {
+            self.stake.store_into(builder, context)?;
+            builder.store_u32(100)?;
+            builder.store_u32(self.factor)?;
+            builder.store_u256(&self.key)?;
+            builder.store_u256(&self.key)
+        }
+    }
 
     fn executor_params(config: &BlockchainConfig, now: u32) -> Result<ExecutorParams> {
         let capabilities = config.get_global_version()?.capabilities;
@@ -2644,6 +2665,87 @@ mod launch_flow_test {
             &mut data.as_slice()?,
         )?;
         crate::util::elector::data::PartialElectorData::from_abi(value).map_err(Into::into)
+    }
+
+    #[test]
+    fn embedded_elector_election_fits_half_production_special_gas() -> Result<()> {
+        const ELECT_AT: u32 = 100_000;
+        const PARTICIPANTS: usize = 1_095;
+        let mut genesis = ZerostateConfig::default();
+        genesis.global_id = -239;
+        genesis.config_public_key = Some(
+            ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([0x42; 32])).public_key,
+        );
+        genesis.validators = (1..=13)
+            .map(|n| ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([n; 32])))
+            .collect();
+        genesis.prepare_config_params(ELECT_AT)?;
+        genesis.add_required_accounts()?;
+        let state = genesis.build_masterchain_state(ELECT_AT)?;
+        let config = state.load_custom()?.context("missing config")?.config;
+        assert_eq!(config.get_validator_count_params()?.max_validators, 400);
+        let gas_limit = config.get_gas_prices(true)?.special_gas_limit;
+        assert_eq!(gas_limit, 100_000_000);
+        let elector_hash = config.get_elector_address()?;
+        let elector_addr = StdAddr::new(-1, elector_hash);
+        let (_, mut elector_state) = state
+            .load_accounts()?
+            .get(&elector_hash)?
+            .context("missing elector account")?;
+
+        let mut participants = Dict::<HashBytes, GasParticipant>::new();
+        let mut total_stake = 0u128;
+        for i in 0..PARTICIPANTS {
+            let key = HashBytes::from(Sha256::digest(format!("elector-gas-{i}").as_bytes()));
+            let stake = 10_000_000_000_000u128 + (i as u128 + 1) * 1_000_000_000;
+            participants.set(key, GasParticipant {
+                stake: Tokens::new(stake),
+                factor: 65_536 + i as u32 * 17,
+                key,
+            })?;
+            total_stake += stake;
+        }
+        let mut election = CellBuilder::new();
+        election.store_u32(ELECT_AT)?;
+        election.store_u32(ELECT_AT - 1)?;
+        Tokens::new(10_000_000_000_000).store_into(&mut election, Cell::empty_context())?;
+        Tokens::new(total_stake).store_into(&mut election, Cell::empty_context())?;
+        participants.store_into(&mut election, Cell::empty_context())?;
+        election.store_bit_zero()?; // failed
+        election.store_bit_zero()?; // finished
+
+        let mut data = CellBuilder::new();
+        data.store_bit_one()?;
+        data.store_reference(election.build()?)?;
+        data.store_bit_zero()?; // credits
+        data.store_bit_zero()?; // past elections
+        Tokens::ZERO.store_into(&mut data, Cell::empty_context())?;
+        data.store_u32(0)?;
+        data.store_u256(&HashBytes::ZERO)?;
+        let mut account = elector_state.load_account()?.context("missing elector account")?;
+        account.balance.tokens = Tokens::new(100_000_000_000_000_000);
+        let AccountState::Active(init) = &mut account.state else {
+            anyhow::bail!("elector account is inactive");
+        };
+        init.data = Some(data.build()?);
+        account.storage_stat.used = compute_storage_used(&account)?;
+        elector_state.account = Lazy::new(&OptionalAccount(Some(account)))?;
+
+        let output = tick(&elector_addr, &elector_state, &config, ELECT_AT, TickTock::Tick)?;
+        let transaction = output.transaction.load()?;
+        let info = transaction.info.load()?;
+        let TxInfo::TickTock(info) = info else {
+            anyhow::bail!("expected tick transaction");
+        };
+        let ComputePhase::Executed(phase) = info.compute_phase else {
+            anyhow::bail!("election compute phase was skipped");
+        };
+        let gas_used = phase.gas_used.into_inner();
+        println!("REAL_ELECTOR_GAS validators=400 participants={PARTICIPANTS} gas={gas_used} limit={gas_limit}");
+        assert_eq!(phase.exit_code, 0);
+        assert_eq!(output.transaction_meta.out_msgs.len(), 1);
+        assert!(gas_used <= gas_limit / 2);
+        Ok(())
     }
 
     #[test]
