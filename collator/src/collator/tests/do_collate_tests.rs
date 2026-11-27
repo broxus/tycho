@@ -4,6 +4,576 @@ use tycho_util::FastHashMap;
 
 use super::CollatorStdImpl;
 use crate::collator::types::BlockCollationDataBuilder;
+#[test]
+fn config_admission_keeps_previous_on_invalid_updates() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use tycho_crypto::ed25519::{PublicKey, SecretKey};
+    use tycho_types::cell::{Cell, CellBuilder, CellFamily, HashBytes};
+    use tycho_types::dict::{Dict, build_dict_from_sorted_iter};
+    use tycho_types::num::Tokens;
+    use tycho_types::prelude::{Boc, Store};
+
+    use super::finalize::admit_config;
+
+    let root = Boc::decode(include_bytes!("../../../../test/data/zerostate.boc"))
+        .context("decode zerostate")?;
+    let state = root
+        .parse::<Box<ShardStateUnsplit>>()
+        .context("parse zerostate")?;
+    let previous = state
+        .load_custom()
+        .context("load state extra")?
+        .unwrap()
+        .config;
+    let now = state.gen_utime;
+    let validator = previous
+        .get_current_validator_set()
+        .context("load current set")?
+        .list[0]
+        .clone();
+
+    let mut duplicate = previous.clone();
+    let mut second = validator.clone();
+    second.prev_total_weight = validator.weight;
+    let set = ValidatorSet {
+        utime_since: now,
+        utime_until: now,
+        main: 2u16.try_into()?,
+        total_weight: validator.weight.checked_mul(2).unwrap(),
+        list: vec![validator.clone(), second],
+    };
+    duplicate
+        .params
+        .set::<ConfigParam36>(&set)
+        .context("store duplicate")?;
+    assert_eq!(
+        admit_config(&previous, Some(duplicate), now),
+        (previous.clone(), false)
+    );
+
+    let mut weak = previous.clone();
+    let mut weak_set = set.clone();
+    weak_set.list[1].public_key = HashBytes([0; 32]);
+    weak.params
+        .set::<ConfigParam36>(&weak_set)
+        .context("store weak")?;
+    assert_eq!(
+        admit_config(&previous, Some(weak), now),
+        (previous.clone(), false)
+    );
+
+    let mut malformed_dict = previous.clone();
+    let mut other = validator.clone();
+    other.public_key = HashBytes(PublicKey::from(&SecretKey::from_bytes([0x42; 32])).to_bytes());
+    let dict =
+        build_dict_from_sorted_iter([(0u16, &validator), (1u16, &other)], Cell::empty_context())?;
+    let mut builder = CellBuilder::new();
+    builder.store_u8(0x12)?;
+    builder.store_u32(now)?;
+    builder.store_u32(now)?;
+    builder.store_u16(1)?;
+    builder.store_u16(1)?;
+    builder.store_u64(validator.weight)?;
+    dict.store_into(&mut builder, Cell::empty_context())?;
+    malformed_dict
+        .params
+        .set_raw(37, builder.build()?)
+        .context("store malformed dictionary")?;
+    assert_eq!(
+        admit_config(&previous, Some(malformed_dict), now),
+        (previous.clone(), false)
+    );
+
+    let mut malformed_optional_set = previous.clone();
+    malformed_optional_set.params.set_raw(38, Cell::default())?;
+    assert_eq!(
+        admit_config(&previous, Some(malformed_optional_set), now),
+        (previous.clone(), false)
+    );
+
+    let mut invalid_burning = previous.clone();
+    let mut burning = CellBuilder::new();
+    burning.store_u8(1)?;
+    burning.store_bit_zero()?;
+    burning.store_u32(2)?;
+    burning.store_u32(1)?;
+    invalid_burning.params.set_raw(5, burning.build()?)?;
+    assert_eq!(
+        admit_config(&previous, Some(invalid_burning), now),
+        (previous.clone(), false)
+    );
+
+    let mut missing_partitions = previous.clone();
+    let mut collation = missing_partitions.get_collation_config()?;
+    collation.msgs_exec_params.group_slots_fractions = Dict::new();
+    missing_partitions.params.set_collation_config(&collation)?;
+    assert_eq!(
+        admit_config(&previous, Some(missing_partitions), now),
+        (previous.clone(), false)
+    );
+
+    let mut zero_divisor = previous.clone();
+    let mut collation = zero_divisor.get_collation_config()?;
+    collation.wu_used_to_import_next_anchor = 0;
+    zero_divisor.params.set_collation_config(&collation)?;
+    assert_eq!(
+        admit_config(&previous, Some(zero_divisor), now),
+        (previous.clone(), false)
+    );
+
+    let mut zero_execute_divisor = previous.clone();
+    let mut collation = zero_execute_divisor.get_collation_config()?;
+    collation.work_units_params.execute.execute_delimiter = 0;
+    zero_execute_divisor.params.set_collation_config(&collation)?;
+    assert_eq!(
+        admit_config(&previous, Some(zero_execute_divisor), now),
+        (previous.clone(), false)
+    );
+
+    let mut zero_buffer = previous.clone();
+    let mut collation = zero_buffer.get_collation_config()?;
+    collation.msgs_exec_params.buffer_limit = 0;
+    zero_buffer.params.set_collation_config(&collation)?;
+    assert_eq!(
+        admit_config(&previous, Some(zero_buffer), now),
+        (previous.clone(), false)
+    );
+
+    for invalid_counts in [
+        tycho_types::models::ValidatorCountParams {
+            min_validators: 2,
+            ..previous.params.get_validator_count_params()?
+        },
+        tycho_types::models::ValidatorCountParams {
+            max_main_validators: 254,
+            ..previous.params.get_validator_count_params()?
+        },
+        tycho_types::models::ValidatorCountParams {
+            min_validators: 20,
+            max_validators: 19,
+            ..previous.params.get_validator_count_params()?
+        },
+    ] {
+        let mut invalid = previous.clone();
+        invalid.params.set_validator_count_params(&invalid_counts)?;
+        assert_eq!(
+            admit_config(&previous, Some(invalid), now),
+            (previous.clone(), false)
+        );
+    }
+
+    let mut undersized_buffer = previous.clone();
+    let mut consensus = undersized_buffer.get_consensus_config()?;
+    consensus.payload_batch_bytes = 1u32.try_into()?;
+    consensus.payload_buffer_bytes = consensus.payload_batch_bytes;
+    undersized_buffer.params.set_consensus_config(&consensus)?;
+    assert_eq!(
+        admit_config(&previous, Some(undersized_buffer), now),
+        (previous.clone(), false)
+    );
+
+    let mut oversized_point = previous.clone();
+    let mut consensus = oversized_point.get_consensus_config()?;
+    consensus.payload_batch_bytes = u32::MAX.try_into()?;
+    consensus.payload_buffer_bytes = u32::MAX.try_into()?;
+    oversized_point.params.set_consensus_config(&consensus)?;
+    assert_eq!(
+        admit_config(&previous, Some(oversized_point), now),
+        (previous.clone(), false)
+    );
+
+    let mut oversized_reward = previous.clone();
+    let mut reward = oversized_reward.get_block_creation_rewards()?;
+    reward.masterchain_block_fee = Tokens::new((1u128 << 64) + 1);
+    oversized_reward.params.set_block_creation_rewards(&reward)?;
+    assert_eq!(
+        admit_config(&previous, Some(oversized_reward), now),
+        (previous.clone(), false)
+    );
+
+    let mut oversized_gas = previous.clone();
+    let mut gas = oversized_gas.get_gas_prices(true)?;
+    gas.gas_price = 1 << 48;
+    oversized_gas.params.set_gas_prices(true, &gas)?;
+    assert_eq!(
+        admit_config(&previous, Some(oversized_gas), now),
+        (previous.clone(), false)
+    );
+
+    let mut oversized_sizes = previous.clone();
+    let mut sizes = tycho_executor::ParsedConfig::DEFAULT_SIZE_LIMITS_CONFIG;
+    sizes.max_ext_msg_size = (8 << 20) + 1;
+    oversized_sizes.params.set_size_limits(&sizes)?;
+    assert_eq!(
+        admit_config(&previous, Some(oversized_sizes), now),
+        (previous.clone(), false)
+    );
+
+    let mut oversized_depth = previous.clone();
+    let mut sizes = tycho_executor::ParsedConfig::DEFAULT_SIZE_LIMITS_CONFIG;
+    sizes.max_vm_data_depth = 4097;
+    oversized_depth.params.set_size_limits(&sizes)?;
+    assert_eq!(
+        admit_config(&previous, Some(oversized_depth), now),
+        (previous.clone(), false)
+    );
+
+    let mut reversed_interval = previous.clone();
+    let mut collation = reversed_interval.get_collation_config()?;
+    collation.mc_block_max_interval_ms = 1;
+    collation.mc_block_min_interval_ms = collation.mc_block_max_interval_ms + 1;
+    reversed_interval.params.set_collation_config(&collation)?;
+    assert_eq!(
+        admit_config(&previous, Some(reversed_interval), now),
+        (previous.clone(), false)
+    );
+
+    let mut malformed_slasher = previous.clone();
+    malformed_slasher.params.set_raw(666, Cell::default())?;
+    assert_eq!(
+        admit_config(&previous, Some(malformed_slasher), now),
+        (previous.clone(), false)
+    );
+
+    let mut missing_current = previous.clone();
+    missing_current.params.remove(34)?;
+    assert_eq!(
+        admit_config(&previous, Some(missing_current), now),
+        (previous.clone(), false)
+    );
+
+    let mut too_small = previous.clone();
+    let small_set = ValidatorSet {
+        utime_since: now,
+        utime_until: now,
+        main: 2u16.try_into()?,
+        total_weight: 2,
+        list: vec![
+            ValidatorDescription {
+                weight: 1,
+                prev_total_weight: 0,
+                ..validator.clone()
+            },
+            ValidatorDescription {
+                public_key: HashBytes(
+                    PublicKey::from(&SecretKey::from_bytes([0x43; 32])).to_bytes(),
+                ),
+                weight: 1,
+                prev_total_weight: 1,
+                ..validator.clone()
+            },
+        ],
+    };
+    too_small.params.set::<ConfigParam36>(&small_set)?;
+    assert_eq!(
+        admit_config(&previous, Some(too_small), now),
+        (previous.clone(), false)
+    );
+
+    let mut too_large = previous.clone();
+    let large_list = (1..=254u16)
+        .map(|index| ValidatorDescription {
+            public_key: HashBytes(
+                PublicKey::from(&SecretKey::from_bytes([index as u8; 32])).to_bytes(),
+            ),
+            weight: 1,
+            prev_total_weight: index as u64 - 1,
+            ..validator.clone()
+        })
+        .collect();
+    too_large.params.set::<ConfigParam36>(&ValidatorSet {
+        utime_since: now,
+        utime_until: now,
+        main: 254u16.try_into()?,
+        total_weight: 254,
+        list: large_list,
+    })?;
+    assert_eq!(
+        admit_config(&previous, Some(too_large), now),
+        (previous.clone(), false)
+    );
+
+    let mut old_mandatory = previous.clone();
+    old_mandatory.params.set_raw(42, Cell::default())?;
+    old_mandatory.params.set_mandatory_params(&[42])?;
+    let mut removed_mandatory = old_mandatory.clone();
+    removed_mandatory.params.remove(42)?;
+    removed_mandatory.params.set_mandatory_params(&[0])?;
+    assert_eq!(
+        admit_config(&old_mandatory, Some(removed_mandatory), now),
+        (old_mandatory, false)
+    );
+
+    let mut valid = previous.clone();
+    let mut reward = valid.get_block_creation_rewards()?;
+    reward.masterchain_block_fee = Tokens::new(reward.masterchain_block_fee.into_inner() + 1);
+    valid.params.set_block_creation_rewards(&reward)?;
+    assert_eq!(
+        admit_config(&previous, Some(valid.clone()), now),
+        (valid, true)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn config_account_candidates_reach_masterchain_state_finalization() -> anyhow::Result<()> {
+    use std::sync::Arc;
+
+    use anyhow::Context;
+    use tycho_block_util::state::{MinRefMcStateTracker, ShardStateStuff};
+    use tycho_core::global_config::ZerostateId;
+    use tycho_types::cell::{CellBuilder, CellFamily, HashBytes, Lazy};
+    use tycho_types::prelude::{Boc, Store};
+
+    use super::finalize::{FinalizeState, admission_validation_count, parse_config_account_data};
+    use super::phase::Phase;
+    use crate::collator::types::BlockCollationDataBuilder;
+    use crate::types::CollatorConfig;
+
+    let bytes = include_bytes!("../../../../test/data/zerostate.boc");
+    let root = Boc::decode(bytes)?;
+    let state = root.parse::<Box<ShardStateUnsplit>>()?;
+    let zerostate = ZerostateId {
+        seqno: state.seqno,
+        root_hash: *root.repr_hash(),
+        file_hash: Boc::file_hash_blake(bytes),
+    };
+    let prev_state = ShardStateStuff::from_root(
+        &zerostate.as_block_id(),
+        root,
+        MinRefMcStateTracker::new().insert(&state),
+    )?;
+    let previous = prev_state.state_extra()?.config.clone();
+
+    // Model the config account's post-transaction data layout. Finalization
+    // parses its first reference into the candidate configuration.
+    let from_account_data = |candidate: &BlockchainConfig| -> anyhow::Result<BlockchainConfig> {
+        let mut data = CellBuilder::new();
+        data.store_reference(
+            candidate
+                .params
+                .as_dict()
+                .root()
+                .clone()
+                .context("empty params")?,
+        )?;
+        data.store_u32(0)?;
+        data.store_u256(&HashBytes::ZERO)?;
+        data.store_bit_zero()?;
+        let data = data.build()?;
+        Ok(BlockchainConfig {
+            address: previous.address,
+            params: parse_config_account_data(&data).context("valid config account data")?,
+        })
+    };
+
+    assert!(parse_config_account_data(&tycho_types::cell::Cell::default()).is_none());
+    assert!(parse_config_account_data(&tycho_types::cell::Cell::default()).is_none());
+
+    let finalize = |prev_state: &ShardStateStuff,
+                    candidate: BlockchainConfig|
+     -> anyhow::Result<McStateExtra> {
+        let mut builder = BlockCollationDataBuilder::new(
+            BlockIdShort {
+                shard: ShardIdent::MASTERCHAIN,
+                seqno: prev_state.block_id().seqno + 1,
+            },
+            HashBytes::ZERO,
+            prev_state.block_id().seqno,
+            (prev_state.state().gen_utime as u64 + 1) * 1000,
+            HashBytes::ZERO,
+            None,
+        );
+        builder.set_shards(
+            prev_state
+                .shards()?
+                .iter()
+                .map(|entry| entry.map(|(id, descr)| (id, Box::new(descr))))
+                .collect::<Result<_, _>>()?,
+        );
+        let limits = prev_state.config_params()?.get_block_limits(true)?;
+        let mut data = builder.build(prev_state.state().gen_lt, limits);
+        let (extra, _) = Phase::<FinalizeState>::create_mc_state_extra(
+            &mut data,
+            0,
+            Some(from_account_data(&candidate)?),
+            prev_state,
+            0,
+            Arc::new(CollatorConfig::default()),
+            zerostate,
+        )?;
+        Ok(extra)
+    };
+
+    let mut invalid = previous.clone();
+    let mut collation = invalid.get_collation_config()?;
+    collation.wu_used_to_import_next_anchor = 0;
+    invalid.params.set_collation_config(&collation)?;
+    let first = finalize(&prev_state, invalid.clone())?;
+    let validation_count = admission_validation_count(&previous, &invalid);
+    assert!(validation_count > 0);
+    assert_eq!(first.config, previous);
+    assert!(!first.after_key_block);
+    assert_eq!(
+        first.validator_info.validator_list_hash_short,
+        prev_state
+            .state_extra()?
+            .validator_info
+            .validator_list_hash_short
+    );
+    assert_eq!(
+        first.validator_info.catchain_seqno,
+        prev_state.state_extra()?.validator_info.catchain_seqno
+    );
+
+    // Recreate the state an applier would obtain from the authenticated
+    // state extra, then process the same divergent account data again.
+    let mut next_state = prev_state.state().clone();
+    next_state.seqno += 1;
+    next_state.gen_utime += 1;
+    next_state.custom = Some(Lazy::new(&first)?);
+    let next_root = CellBuilder::build_from(&next_state)?;
+    let next_id = BlockId {
+        shard: ShardIdent::MASTERCHAIN,
+        seqno: next_state.seqno,
+        root_hash: *next_root.repr_hash(),
+        file_hash: Boc::file_hash_blake(Boc::encode(&next_root)),
+    };
+    let next = ShardStateStuff::from_state_and_root(
+        &next_id,
+        Box::new(next_state),
+        next_root,
+        MinRefMcStateTracker::new().insert_untracked(),
+    )?;
+    let second = finalize(&next, invalid.clone())?;
+    assert_eq!(second.config, previous);
+    assert!(!second.after_key_block);
+    assert_eq!(
+        admission_validation_count(&previous, &invalid),
+        validation_count
+    );
+
+    use tycho_crypto::ed25519::{PublicKey, SecretKey};
+    use tycho_types::dict::build_dict_from_sorted_iter;
+    let validator = previous.get_current_validator_set()?.list[0].clone();
+    let distinct_key = HashBytes(PublicKey::from(&SecretKey::from_bytes([0x43; 32])).to_bytes());
+    let small_set = ValidatorSet {
+        utime_since: prev_state.state().gen_utime,
+        utime_until: prev_state.state().gen_utime,
+        main: 2u16.try_into()?,
+        total_weight: 2,
+        list: vec![
+            ValidatorDescription {
+                weight: 1,
+                prev_total_weight: 0,
+                ..validator.clone()
+            },
+            ValidatorDescription {
+                public_key: distinct_key,
+                weight: 1,
+                prev_total_weight: 1,
+                ..validator.clone()
+            },
+        ],
+    };
+    let mut cases = Vec::new();
+    let mut subset_too_small = previous.clone();
+    subset_too_small.params.set::<ConfigParam36>(&small_set)?;
+    cases.push(("subset too small", subset_too_small));
+
+    let mut duplicate = previous.clone();
+    let mut duplicate_set = small_set.clone();
+    duplicate_set.list[1].public_key = validator.public_key;
+    duplicate.params.set::<ConfigParam36>(&duplicate_set)?;
+    cases.push(("duplicate key", duplicate));
+
+    let mut weak = previous.clone();
+    let mut weak_set = small_set.clone();
+    weak_set.list[1].public_key = HashBytes::ZERO;
+    weak.params.set::<ConfigParam36>(&weak_set)?;
+    cases.push(("small-order key", weak));
+
+    let mut malformed_dict = previous.clone();
+    let mut other = validator.clone();
+    other.public_key = distinct_key;
+    let dict = build_dict_from_sorted_iter(
+        [(0u16, &validator), (1u16, &other)],
+        tycho_types::cell::Cell::empty_context(),
+    )?;
+    let mut builder = CellBuilder::new();
+    builder.store_u8(0x12)?;
+    builder.store_u32(prev_state.state().gen_utime)?;
+    builder.store_u32(prev_state.state().gen_utime)?;
+    builder.store_u16(1)?;
+    builder.store_u16(1)?;
+    builder.store_u64(validator.weight)?;
+    dict.store_into(&mut builder, tycho_types::cell::Cell::empty_context())?;
+    malformed_dict.params.set_raw(37, builder.build()?)?;
+    cases.push(("malformed dictionary", malformed_dict));
+
+    let mut malformed_slasher = previous.clone();
+    malformed_slasher
+        .params
+        .set_raw(666, tycho_types::cell::Cell::default())?;
+    cases.push(("malformed slasher", malformed_slasher));
+
+    let mut removed_mandatory = previous.clone();
+    removed_mandatory.params.remove(14)?;
+    removed_mandatory.params.set_mandatory_params(&[0])?;
+    cases.push(("removed mandatory", removed_mandatory));
+
+    for (name, candidate) in cases {
+        let first = finalize(&prev_state, candidate.clone()).with_context(|| name.to_owned())?;
+        let validation_count = admission_validation_count(&previous, &candidate);
+        assert!(validation_count > 0, "{name}");
+        assert_eq!(first.config, previous, "{name}");
+        assert!(!first.after_key_block, "{name}");
+        let second = finalize(&next, candidate.clone()).with_context(|| name.to_owned())?;
+        assert_eq!(
+            admission_validation_count(&previous, &candidate),
+            validation_count,
+            "{name} was revalidated"
+        );
+        assert_eq!(second.config, previous, "{name} next block");
+        assert!(!second.after_key_block, "{name} next block");
+    }
+
+    let mut valid = previous.clone();
+    let mut reward = valid.get_block_creation_rewards()?;
+    reward.masterchain_block_fee =
+        tycho_types::num::Tokens::new(reward.masterchain_block_fee.into_inner() + 1);
+    valid.params.set_block_creation_rewards(&reward)?;
+    let accepted = finalize(&next, valid.clone())?;
+    assert_eq!(accepted.config, valid);
+    assert!(accepted.after_key_block);
+
+    // The next block reads the same parameters from the config contract.
+    // Its state must match the contract, without an output-only config value
+    // that would turn this unchanged candidate into another key block.
+    let mut after_accepted = next.state().clone();
+    after_accepted.seqno += 1;
+    after_accepted.gen_utime += 1;
+    after_accepted.custom = Some(Lazy::new(&accepted)?);
+    let after_accepted_root = CellBuilder::build_from(&after_accepted)?;
+    let after_accepted_id = BlockId {
+        shard: ShardIdent::MASTERCHAIN,
+        seqno: after_accepted.seqno,
+        root_hash: *after_accepted_root.repr_hash(),
+        file_hash: Boc::file_hash_blake(Boc::encode(&after_accepted_root)),
+    };
+    let after_accepted_state = ShardStateStuff::from_state_and_root(
+        &after_accepted_id,
+        Box::new(after_accepted),
+        after_accepted_root,
+        MinRefMcStateTracker::new().insert_untracked(),
+    )?;
+    let unchanged = finalize(&after_accepted_state, valid.clone())?;
+    assert_eq!(unchanged.config, valid);
+    assert!(!unchanged.after_key_block);
+    Ok(())
+}
+
 use crate::types::ProcessedToByPartitions;
 
 #[test]

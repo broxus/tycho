@@ -1875,7 +1875,7 @@ impl CollatorStdImpl {
 
                 // calculate mc block max interval threshold after the previous mc block
                 let mc_block_max_interval_threshold = working_state.mc_data.gen_chain_time
-                    + working_state.collation_config.mc_block_max_interval_ms as u64;
+                    .saturating_add(working_state.collation_config.mc_block_max_interval_ms as u64);
 
                 // check if should import anchor after fixed wu used by blocks collation
                 let wu_used_from_last_anchor = working_state.wu_used_from_last_anchor;
@@ -1895,8 +1895,9 @@ impl CollatorStdImpl {
                     "wu_used_sum"
                 ),])
                 .set(wu_used_from_last_anchor as f64);
-                let can_import_anchors_count =
-                    wu_used_from_last_anchor.saturating_div(wu_used_to_import_next_anchor);
+                let can_import_anchors_count = wu_used_from_last_anchor
+                    .checked_div(wu_used_to_import_next_anchor)
+                    .unwrap_or(0);
                 metrics::gauge!("tycho_collator_can_import_anchors_count")
                     .set(can_import_anchors_count as f64);
 

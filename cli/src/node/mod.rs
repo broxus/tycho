@@ -8,6 +8,7 @@ use futures_util::future;
 use futures_util::future::BoxFuture;
 use tycho_block_util::block::BlockIdRelation;
 use tycho_collator::collator::CollatorStdImplFactory;
+use tycho_collator::config_admission::validate_config_candidate;
 use tycho_collator::internal_queue::queue::{QueueConfig, QueueFactory, QueueFactoryStdImpl};
 use tycho_collator::internal_queue::state::storage::QueueStateImplFactory;
 use tycho_collator::manager::CollationManager;
@@ -176,7 +177,11 @@ impl Node {
             .shard_state_storage()
             .load_state(last_block_id.seqno, last_block_id)
             .await
-            .context("failed to load mc zerostate on run")?;
+            .context("failed to load masterchain boot state")?;
+
+        let boot_config = &mc_state.state_extra()?.config;
+        validate_config_candidate(boot_config, None, mc_state.as_ref().gen_utime)
+            .context("invalid masterchain boot configuration")?;
 
         {
             let current_validator_set = mc_state.config_params()?.get_current_validator_set()?;

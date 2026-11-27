@@ -1,4 +1,5 @@
 pub mod collator;
+pub mod config_admission;
 pub mod internal_queue;
 pub mod manager;
 pub mod mempool;

@@ -106,14 +106,16 @@ impl InputBufferData {
 
     fn add(&mut self, payload: Bytes) {
         let payload_bytes = payload.len();
-        assert!(
-            payload_bytes <= self.payload_buffer_bytes,
-            "cannot buffer too large message of {payload_bytes} bytes: \
-            increase config value of PAYLOAD_BUFFER_BYTES={} \
-            or filter out insanely large messages prior sending them to mempool",
-            self.payload_buffer_bytes
-        );
-
+        if payload_bytes > self.payload_buffer_bytes {
+            tracing::warn!(
+                payload_bytes,
+                buffer_limit = self.payload_buffer_bytes,
+                "external message exceeds consensus input buffer limit"
+            );
+            metrics::counter!("tycho_mempool_evicted_externals_count").increment(1);
+            metrics::counter!("tycho_mempool_evicted_externals_size").increment(payload_bytes as _);
+            return;
+        }
         let max_data_bytes = self.payload_buffer_bytes - payload_bytes;
         let data_bytes_pre = self.data_bytes;
         if self.data_bytes > max_data_bytes {
@@ -176,6 +178,24 @@ impl InputBufferData {
         if self.data.capacity() >= len.saturating_mul(4) {
             self.data.shrink_to(len.saturating_mul(2));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_external_is_dropped_without_panicking() {
+        let mut buffer = InputBufferData {
+            payload_buffer_bytes: 4,
+            payload_batch_bytes: 4,
+            ..Default::default()
+        };
+        buffer.push(Bytes::from_static(b"12345"));
+        assert!(buffer.fetch_inner(false).is_empty());
+        buffer.push(Bytes::from_static(b"1234"));
+        assert_eq!(buffer.fetch_inner(false), vec![Bytes::from_static(b"1234")]);
     }
 }
 

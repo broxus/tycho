@@ -1,6 +1,7 @@
-use std::num::{NonZeroU8, NonZeroU32};
+use std::num::NonZeroU32;
 
 use anyhow::{Context, Result};
+use tycho_block_util::config::StdSlasherParams;
 use tycho_types::cell::Lazy;
 use tycho_types::dict;
 use tycho_types::models::{
@@ -14,24 +15,6 @@ use super::{
 };
 use crate::util::BitSet;
 
-/// ```tlb
-/// slasher_params#01
-///     address:bits256
-///     blocks_batch_size:uint8
-///     { blocks_batch_size > 0 }
-///     = ConfigParam 666;
-/// ```
-#[derive(Debug, Store, Load)]
-#[tlb(tag = "#01")]
-pub struct StdSlasherParams {
-    pub address: HashBytes,
-    pub blocks_batch_size: NonZeroU8,
-}
-
-impl StdSlasherParams {
-    pub const IDX: u32 = 666;
-}
-
 pub struct StdSlasherContract;
 
 impl StdSlasherContract {
@@ -44,7 +27,7 @@ impl SlasherContract for StdSlasherContract {
     }
 
     fn find_params(&self, config: &BlockchainConfigParams) -> Result<Option<SlasherParams>> {
-        let Some(raw) = config.get_raw_cell_ref(StdSlasherParams::IDX)? else {
+        let Some(raw) = config.get_raw_cell_ref(StdSlasherParams::ID)? else {
             return Ok(None);
         };
         let params = raw.parse::<StdSlasherParams>()?;

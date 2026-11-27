@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tycho_collator::collator::work_units::pack_into_u16;
+use tycho_collator::config_admission::validate_config_candidate;
 use tycho_crypto::ed25519;
 use tycho_types::cell::Lazy;
 use tycho_types::models::*;
@@ -91,6 +92,13 @@ fn generate_zerostate(
     let state = config
         .build_masterchain_state(now)
         .context("failed to build masterchain zerostate")?;
+
+    let final_config = &state
+        .load_custom()?
+        .context("masterchain zerostate has no state extra")?
+        .config;
+    validate_config_candidate(final_config, None, now)
+        .context("invalid zerostate configuration")?;
 
     let boc = CellBuilder::build_from(&state).context("failed to serialize zerostate")?;
 
@@ -1013,6 +1021,64 @@ fn build_minter_account(pubkey: &ed25519::PublicKey, address: &HashBytes) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_zerostate_runs_full_config_admission() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("config.json");
+        let output = temp.path().join("zerostate.boc");
+        let mut config = ZerostateConfig::default();
+        config.validators = (1..=3)
+            .map(|n| ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([n; 32])))
+            .collect();
+        config.config_public_key = Some(config.validators[0]);
+        config.minter_public_key = config.config_public_key;
+
+        let mut invalid_divisor = config.params.get_collation_config()?;
+        invalid_divisor.wu_used_to_import_next_anchor = 0;
+        config.params.set_collation_config(&invalid_divisor)?;
+        std::fs::write(&input, serde_json::to_vec(&config)?)?;
+        let error = generate_zerostate(&input, &output, 1, false).unwrap_err();
+        assert!(format!("{error:#}").contains("wu_used_to_import_next_anchor"), "{error:#}");
+        assert!(!output.exists());
+
+        let mut valid = ZerostateConfig::default();
+        valid.validators = config.validators;
+        valid.config_public_key = config.config_public_key;
+        valid.minter_public_key = config.minter_public_key;
+        valid.params.set_raw(666, Cell::default())?;
+        std::fs::write(&input, serde_json::to_vec(&valid)?)?;
+        let error = generate_zerostate(&input, &output, 1, false).unwrap_err();
+        assert!(format!("{error:#}").contains("config param 666"), "{error:#}");
+        assert!(!output.exists());
+        Ok(())
+    }
+
+    fn account_code_hash(account: Account) -> HashBytes {
+        let AccountState::Active(state) = account.state else {
+            panic!("generated system account is not active");
+        };
+        *state.code.expect("generated system account has no code").repr_hash()
+    }
+
+    #[test]
+    fn embedded_system_contract_code_matches_current_sources() {
+        let public_key = ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
+        let address = HashBytes([0x55; 32]);
+
+        let config = build_config_account(&public_key, &address, Tokens::ZERO, None).unwrap();
+        assert_eq!(
+            account_code_hash(config).to_string(),
+            "b55457ad18b481406e71284e09b9c8cf908e6f0cc3014496cfce9472ef3dd904",
+        );
+
+        let elector = build_elector_account(&address, Tokens::ZERO, None).unwrap();
+        assert_eq!(
+            account_code_hash(elector).to_string(),
+            "2d567e97c73b16ac9c533dc0d9d71dd13e78d4881358953d211103e397c146b2",
+        );
+    }
+
 
     #[test]
     fn public_key_fields_reject_weak_keys() {

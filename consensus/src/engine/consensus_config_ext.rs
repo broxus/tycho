@@ -4,6 +4,11 @@ use anyhow::{Result, ensure};
 use tycho_types::models::{ConsensusConfig, GenesisInfo};
 
 use crate::dag::{WAVE_ROUNDS, Wave};
+use crate::models::Point;
+
+pub const MAX_CONSENSUS_POINT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PAYLOAD_BUFFER_BYTES: u32 = 256 * 1024 * 1024;
+const MAX_ROUND_WINDOW: u32 = 4096;
 
 /// ```text
 ///    RESET_ROUNDS      DagFront.top() == DagHead.next()
@@ -96,7 +101,7 @@ impl ConsensusConfigExt for ConsensusConfig {
     /// applies only to TKA internally in mempool; allows to stop mempool a bit before vset
     /// switch round to suppress leader-stage points; see [`crate::dag::RequireRegularPoints`]
     fn pause_offset(&self) -> u32 {
-        self.max_consensus_lag_rounds.get() as u32 - WAVE_ROUNDS
+        (self.max_consensus_lag_rounds.get() as u32).saturating_sub(WAVE_ROUNDS)
     }
 
     /// applicable only if mempool is configured for stable round rate and it is not paused
@@ -134,6 +139,19 @@ impl ConsensusConfigExt for ConsensusConfig {
             "no need to evict cached externals if can send them in one message"
         );
 
+        ensure!(
+            Point::max_byte_size(self) <= MAX_CONSENSUS_POINT_BYTES,
+            "consensus point size exceeds {MAX_CONSENSUS_POINT_BYTES} bytes"
+        );
+        ensure!(
+            self.payload_buffer_bytes.get() <= MAX_PAYLOAD_BUFFER_BYTES,
+            "payload buffer exceeds {MAX_PAYLOAD_BUFFER_BYTES} bytes"
+        );
+        ensure!(
+            self.max_total_rounds() <= MAX_ROUND_WINDOW,
+            "consensus round window exceeds {MAX_ROUND_WINDOW} rounds"
+        );
+
         Ok(())
     }
 }
@@ -145,5 +163,26 @@ pub trait GenesisInfoExt {
 impl GenesisInfoExt for GenesisInfo {
     fn start_round_aligned(&self) -> u32 {
         Wave::align_genesis(self.start_round).0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consensus_config_rejects_unbounded_allocations() {
+        let mut config = crate::test_utils::default_test_config().conf.consensus;
+        config.payload_batch_bytes = u32::MAX.try_into().unwrap();
+        config.payload_buffer_bytes = u32::MAX.try_into().unwrap();
+        assert!(config.validate().is_err());
+
+        let mut config = crate::test_utils::default_test_config().conf.consensus;
+        config.payload_buffer_bytes = u32::MAX.try_into().unwrap();
+        assert!(config.validate().is_err());
+
+        let mut config = crate::test_utils::default_test_config().conf.consensus;
+        config.sync_support_rounds = u16::MAX.try_into().unwrap();
+        assert!(config.validate().is_err());
     }
 }
