@@ -6,6 +6,7 @@ import {
   Contract,
   ContractProvider,
   Dictionary,
+  DictionaryValue,
   Slice,
   TupleReader,
 } from "@ton/core";
@@ -37,10 +38,10 @@ export function loadConfigData(cs: Slice): ConfigData {
     ),
     seqno: cs.loadUint(32),
     publicKey: cs.loadUintBig(256),
-    proposals: cs.loadDict(Dictionary.Keys.BigUint(256), {
-      parse: loadConfigProposal,
-      serialize: storeConfigProposal,
-    }),
+    proposals: cs.loadDict(
+      Dictionary.Keys.BigUint(256),
+      ConfigProposalValue,
+    ),
   };
 }
 
@@ -94,10 +95,7 @@ export function loadConfigProposal(cs: Slice): ConfigProposal {
     expireAt,
     content,
     isCritical: cs.loadBoolean(),
-    voters: cs.loadDict(Dictionary.Keys.Uint(16), {
-      parse: loadConfigProposalVote,
-      serialize: storeConfigProposalVote,
-    }),
+    voters: cs.loadDict(Dictionary.Keys.Uint(16), ConfigProposalVoteValue),
     weightRemaining: cs.loadIntBig(64),
     vsetId: cs.loadUintBig(256),
     roundsRemaining: cs.loadUint(8),
@@ -125,6 +123,15 @@ export function storeConfigProposal(
       .storeUint(src.losses, 8);
   };
 }
+
+const ConfigProposalValue: DictionaryValue<ConfigProposal> = {
+  serialize: (src, builder) => builder.store(storeConfigProposal(src)),
+  parse: (cs) => {
+    const proposal = loadConfigProposal(cs);
+    cs.endParse();
+    return proposal;
+  },
+};
 
 /// Config proposal content to apply.
 export type ConfigProposalContent = {
@@ -182,6 +189,15 @@ export function storeConfigProposalVote(
 ): (builder: Builder) => void {
   return (builder) => builder.storeUint(src.createdAt, 32);
 }
+
+const ConfigProposalVoteValue: DictionaryValue<ConfigProposalVote> = {
+  serialize: (src, builder) => builder.store(storeConfigProposalVote(src)),
+  parse: (cs) => {
+    const vote = loadConfigProposalVote(cs);
+    cs.endParse();
+    return vote;
+  },
+};
 
 export class Config implements Contract {
   constructor(
@@ -312,13 +328,16 @@ export type ParsedConfigProposal = {
 };
 
 function readProposal(reader: TupleReader): ParsedConfigProposal {
+  const expireAt = reader.readNumber();
+  const isCritical = reader.readBoolean();
+  const content = reader.readTuple();
   return {
-    expireAt: reader.readNumber(),
-    isCritical: reader.readBoolean(),
+    expireAt,
+    isCritical,
     content: {
-      paramIdx: reader.readNumber(),
-      paramValue: reader.readCellOpt(),
-      prevParamValueHash: reader.readBigNumberOpt(),
+      paramIdx: content.readNumber(),
+      paramValue: content.readCellOpt(),
+      prevParamValueHash: content.readBigNumberOpt(),
     },
     vsetId: reader.readBigNumber(),
     voters: new Set(

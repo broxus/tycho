@@ -22,6 +22,7 @@ const VOTE_ALREADY_EXISTS = -2
 const VOTE_ACCEPTED = 2
 const VOTE_ACCEPTED_EXECUTE_NORMAL = 6
 const VOTE_ACCEPTED_EXECUTE_CRITICAL = 7
+const SIGNED_PROPOSAL_VOTE_TAG = 0x566f7445
 
 /// Special param id to change public key.
 /// NOTE: Only works if changing via proposal.
@@ -32,6 +33,12 @@ const PARAM_IDX_CONFIG_CODE = -1000
 /// Special param id to change elector code.
 /// NOTE: Only works if changing via proposal.
 const PARAM_IDX_ELECTOR_CODE = -1001
+
+fun isSpecialCriticalParam(paramIdx: int32): bool {
+    return paramIdx == PARAM_IDX_OWN_PUBKEY
+        || paramIdx == PARAM_IDX_CONFIG_CODE
+        || paramIdx == PARAM_IDX_ELECTOR_CODE;
+}
 
 const PROPOSALS_KEY_LEN = 256
 const VOTES_KEY_LEN = 16
@@ -115,6 +122,7 @@ fun ConfigProposal.startNextRound(mutate self, vsetId: uint256, vsetTotalWeight:
     }
     self.roundsRemaining -= 1;
     self.losses = losses;
+    self.voters = null;
     self.weightRemaining = mulDivFloor(vsetTotalWeight, 3, 4);
     self.vsetId = vsetId;
     return true;
@@ -319,7 +327,7 @@ get fun list_proposals() {
         if (found) {
             iterNext = proposalHash!;
             val proposal = proposalToTuple(proposal!);
-            listPrepend([proposalHash!, proposal], list);
+            list = listPrepend([proposalHash!, proposal], list);
         }
     } while (found);
     return list;
@@ -539,7 +547,7 @@ fun CheckedProposal.prepare(
     // Check that the vote to change the critical parameter was appropriate.
     val (criticalParams, _) = configDict.iDictGetRef(PARAM_KEY_LEN, PARAM_IDX_CRITICAL_PARAMS);
     val (_, foundCritical) = criticalParams.iDictGet(PARAM_KEY_LEN, content.paramIdx);
-    if (foundCritical && !isCritical) {
+    if ((foundCritical || isSpecialCriticalParam(content.paramIdx)) && !isCritical) {
         // Trying to update a critical parameter after a non-critical voting.
         return CheckedProposal { paramIdx: null, paramValue: null };
     }
@@ -695,7 +703,7 @@ fun processCreateProposal(sender: address, queryId: int, body: slice, msgValue: 
         dest: sender,
         body: (answerTag as uint32, queryId as uint64),
     });
-    message.send(SEND_MODE_CARRY_ALL_REMAINING_MESSAGE_VALUE);
+    message.send(mode);
 }
 
 /// Proposal creation logic.
@@ -736,11 +744,10 @@ fun registerVotingProposal(ttl: int, rawContent: cell, isCritical: bool, msgValu
     }
 
     // Check that `isCritical` flag is set for critical params.
-    // FIXME: Why don't we just read it from the config?
     if (!isCritical) {
         val criticalParams = blockchain.configParam(PARAM_IDX_CRITICAL_PARAMS);
         val (_, found) = criticalParams.iDictGet(PARAM_KEY_LEN, content.paramIdx);
-        if (found) {
+        if (found || isSpecialCriticalParam(content.paramIdx)) {
             errorCode = ANSWER_TAG_PROPOSAL_EXPECTED_CRITICAL;
         }
     }
@@ -830,8 +837,16 @@ fun registerVotingProposal(ttl: int, rawContent: cell, isCritical: bool, msgValu
 /// - pubkey
 fun processVoteForProposal(sender: address, queryId: int, body: slice) {
     val signature = body.loadBits(512);
-    val signedCs = body;
     val signed = SignedProposalVote.fromSlice(body);
+
+    val currentVsetId = CurrentVset.load().vset.hash();
+    val signedCs = beginCell()
+        .storeUint(SIGNED_PROPOSAL_VOTE_TAG, 32)
+        .storeUint(signed.validatorIdx, 16)
+        .storeUint(signed.proposalHash, 256)
+        .storeUint(currentVsetId, 256)
+        .endCell()
+        .beginParse();
 
     // Verify message signature.
     var validatorCs = CurrentVset.getValidatorDescription(signed.validatorIdx);
@@ -872,7 +887,7 @@ fun proposalToTuple(cs: slice) {
         val (voterId, _, found) = proposal.voters.uDictGetPrev(VOTES_KEY_LEN, iterNext);
         if (found) {
             iterNext = voterId!;
-            listPrepend(voterId!, votersList);
+            votersList = listPrepend(voterId!, votersList);
         }
     } while (found);
 
