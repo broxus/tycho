@@ -20,6 +20,8 @@ struct PoAData {
     ///
     /// uint256 (validator address) => `Unit`.
     whitelist: dict
+    /// Set by the manager on the first whitelist update, including an empty list.
+    whitelistEnabled: bool
 }
 
 //
@@ -130,7 +132,8 @@ fun afterCodeUpgrade(source: address, _args: slice, queryId: int) {
     var newData = beginCell() //
         .storeSlice(oldData)
         .storeAny(PoAData {
-        whitelist: null
+        whitelist: null,
+        whitelistEnabled: false
     })
         .endCell();
     contract.setData(newData);
@@ -143,7 +146,7 @@ fun afterCodeUpgrade(source: address, _args: slice, queryId: int) {
 //
 fun canParticipateInElection(source: address): bool {
     val data = lazy Storage<PoAData>.load();
-    if (data.customData.whitelist == null) {
+    if (!data.customData.whitelistEnabled) {
         return true;
     }
 
@@ -182,6 +185,7 @@ fun manageWhitelist(source: address, body: slice, add: bool): bool {
     } else {
         data.customData.whitelist.sDictDelete(WHITELIST_KEY_LEN, whitelistedAddr);
     }
+    data.customData.whitelistEnabled = true;
     data.save();
     return true;
 }

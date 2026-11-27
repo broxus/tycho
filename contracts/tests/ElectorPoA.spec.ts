@@ -74,6 +74,7 @@ describe("ElectorPoA", () => {
               activeId: 0,
               activeHash: 0n,
               whitelist: Dictionary.empty(),
+              whitelistEnabled: false,
             })
           )
           .endCell(),
@@ -188,6 +189,7 @@ describe("ElectorPoA", () => {
         elector.accountState.state.data!.asSlice()
       );
       check(data.whitelist);
+      expect(data.whitelistEnabled).toBe(true);
     }
   });
 
@@ -219,6 +221,7 @@ describe("ElectorPoA", () => {
               activeId: 0,
               activeHash: 0n,
               whitelist,
+              whitelistEnabled: true,
             })
           )
           .endCell(),
@@ -254,6 +257,46 @@ describe("ElectorPoA", () => {
         .storeUint(STAKE_ERR_NOT_IN_WHITELIST, 32)
         .endCell()
     );
+  });
+
+  it("keeps admission closed after the manager removes the last address", async () => {
+    const manager = address(`-1:${"b0".repeat(32)}`);
+    const validator = address(
+      "-1:abababababababababababababababababababababababababababababababab"
+    );
+    const params = blockchain.config
+      .asSlice()
+      .loadDictDirect(Dictionary.Keys.Int(32), Dictionary.Values.Cell());
+    params.set(101, beginCell().storeBuffer(manager.hash).endCell());
+    blockchain.setConfig(beginCell().storeDictDirect(params).endCell());
+
+    const elector = await blockchain.getContract(ELECTOR_ADDR);
+    for (const op of [ELECTOR_POA_OP_ADD_ADDRESS, ELECTOR_POA_OP_REMOVE_ADDRESS]) {
+      await elector.receiveMessage(
+        simpleInternal({
+          src: manager,
+          dest: ELECTOR_ADDR,
+          value: toNano(1),
+          body: beginCell().storeUint(op, 32).storeUint(1, 64)
+            .storeBuffer(validator.hash).endCell(),
+        })
+      );
+    }
+
+    const tx = await elector.receiveMessage(
+      simpleInternal({
+        src: validator,
+        dest: ELECTOR_ADDR,
+        value: toNano(1000),
+        body: beginCell().storeUint(ELECTOR_OP_NEW_STAKE, 32)
+          .storeUint(2, 64).endCell(),
+      })
+    );
+    const reply = tx.outMessages.get(0)!;
+    expect(reply.body.beginParse().loadUint(32)).toBe(ANSWER_TAG_STAKE_REJECTED);
+    const response = reply.body.beginParse();
+    response.skip(32 + 64);
+    expect(response.loadUint(32)).toBe(STAKE_ERR_NOT_IN_WHITELIST);
   });
 
   it("should migrate data on code update", async () => {
@@ -329,12 +372,13 @@ describe("ElectorPoA", () => {
     const cs = elector.accountState.state.data!.asSlice();
     loadElectorData(cs);
 
-    expect(cs.remainingBits).toEqual(1);
+    expect(cs.remainingBits).toEqual(2);
 
     const whitelist = cs.loadDict(
       Dictionary.Keys.BigUint(256),
       Dictionary.Values.BitString(0)
     );
     expect(whitelist.size).toEqual(0);
+    expect(cs.loadBit()).toBe(false);
   });
 });

@@ -22,6 +22,7 @@ export const STAKE_ERR_NOT_IN_WHITELIST = 100;
 export type ElectorPoAData = ElectorData & {
   /// Whitelist.
   whitelist: Dictionary<bigint, BitString>;
+  whitelistEnabled: boolean;
 };
 
 export function loadElectorPoAData(cs: Slice): ElectorPoAData {
@@ -31,6 +32,7 @@ export function loadElectorPoAData(cs: Slice): ElectorPoAData {
       Dictionary.Keys.BigUint(256),
       Dictionary.Values.BitString(0)
     ),
+    whitelistEnabled: cs.loadBit(),
   };
 }
 
@@ -38,7 +40,8 @@ export function storeElectorPoAData(
   src: ElectorPoAData
 ): (builder: Builder) => void {
   return (builder) => {
-    builder.store(storeElectorData(src)).storeDict(src.whitelist);
+    builder.store(storeElectorData(src)).storeDict(src.whitelist)
+      .storeBit(src.whitelistEnabled);
   };
 }
 
