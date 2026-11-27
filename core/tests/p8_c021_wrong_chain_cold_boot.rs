@@ -144,8 +144,9 @@ impl Service<ServiceRequest> for AdversarialKeyIdService {
                 None
             };
             let response = match proof {
-                Some(proof) => KeyBlockProof::Found { proof },
+                Some(proof) if !proof.is_empty() => KeyBlockProof::Found { proof },
                 None => KeyBlockProof::NotFound,
+                Some(_) => KeyBlockProof::NotFound,
             };
             return ready(Some(Response::from_tl(proto_overlay::Response::Ok(
                 response,
@@ -218,6 +219,127 @@ async fn p8_c021_a_domain_same_authority_positive_control() -> Result<()> {
         result.boot_result.as_ref().err()
     );
     assert_persisted_after_recovery(&result, 1)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_boot_rejects_non_key_block_in_key_id_response() -> Result<()> {
+    let signer = test_key(0x41);
+    let zerostate = make_zerostate(DOMAIN_A, &signer)?;
+    let ordinary = make_proof(
+        DOMAIN_A,
+        1,
+        &zerostate.id.as_block_id(),
+        0,
+        zerostate.gen_utime,
+        &zerostate.config,
+        &signer,
+        false,
+    )?;
+    ensure!(
+        !ordinary.proof.pre_check_block_proof()?.1.key_block,
+        "test fixture is a key block"
+    );
+    ordinary
+        .proof
+        .check_with_master_state(&zerostate.state)
+        .context("ordinary block proof failed its signature preflight")?;
+
+    let temp = tempfile::tempdir()?;
+    let storage = open_storage(temp.path()).await?;
+    let loopback = make_loopback_rpc(
+        zerostate.id.compute_public_overlay_id(),
+        zerostate.id.as_block_id(),
+        ordinary.id(),
+        ordinary.id(),
+        vec![ordinary.bytes.clone()].into(),
+        ordinary.bytes.clone(),
+    )
+    .await?;
+    let zerostate_path = write_zerostate(temp.path(), &zerostate.bytes)?;
+    let starter = Starter::builder()
+        .with_storage(storage.clone())
+        .with_blockchain_rpc_client(loopback.client.clone())
+        .with_zerostate_id(zerostate.id)
+        .with_config(StarterConfig::default())
+        .ignore_states(true)
+        .build();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(8),
+        starter.cold_boot(
+            ColdBootType::LatestPersistent,
+            Some(FileZerostateProvider(vec![zerostate_path])),
+        ),
+    )
+    .await;
+    let snapshot = snapshot(&storage, &ordinary.id()).await?;
+    eprintln!("non-key cold boot: outcome={outcome:?}, snapshot={snapshot:?}");
+    ensure!(
+        !snapshot.target_has_proof && snapshot.init_mc != Some(ordinary.id()),
+        "cold boot persisted a non-key block as a key block"
+    );
+    ensure!(outcome.is_ok(), "cold boot stalled after rejecting the proof");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_boot_retries_key_ids_after_unavailable_proof() -> Result<()> {
+    let signer = test_key(0x41);
+    let zerostate = make_zerostate(DOMAIN_A, &signer)?;
+    let target = make_key_proof(
+        DOMAIN_A,
+        1,
+        &zerostate.id.as_block_id(),
+        0,
+        zerostate.gen_utime,
+        &zerostate.config,
+        &signer,
+    )?;
+    let result = tokio::time::timeout(
+        Duration::from_secs(8),
+        run_boot_case(
+            "unavailable-proof",
+            zerostate,
+            target,
+            vec![Bytes::new()],
+        ),
+    )
+    .await
+    .context("cold boot remained stuck on an unavailable key-block proof")??;
+    ensure!(result.boot_result.is_ok(), "cold boot failed instead of retrying key IDs");
+    ensure!(!result.after.target_has_proof, "invalid proof was persisted");
+    ensure!(result.proof_requests > 0, "proof request was not exercised");
+    ensure!(result.anchors.len() > 1, "key block IDs were not requested again");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_boot_stops_retrying_repeated_unavailable_proof() -> Result<()> {
+    let signer = test_key(0x41);
+    let zerostate = make_zerostate(DOMAIN_A, &signer)?;
+    let target = make_key_proof(
+        DOMAIN_A,
+        1,
+        &zerostate.id.as_block_id(),
+        0,
+        zerostate.gen_utime,
+        &zerostate.config,
+        &signer,
+    )?;
+    let result = tokio::time::timeout(
+        Duration::from_secs(8),
+        run_boot_case(
+            "repeated-unavailable-proof",
+            zerostate,
+            target,
+            vec![Bytes::new(); 100],
+        ),
+    )
+    .await
+    .context("cold boot remained stuck on repeated unavailable key-block proofs")??;
+    ensure!(result.boot_result.is_ok(), "cold boot failed after bounded retries");
+    ensure!(!result.after.target_has_proof, "unavailable proof was persisted");
+    ensure!(result.anchors.len() == 3, "invalid key ID batches were not bounded");
     Ok(())
 }
 
@@ -815,6 +937,28 @@ fn make_key_proof(
     config: &tycho_types::models::BlockchainConfig,
     signer: &KeyPair,
 ) -> Result<ProofFixture> {
+    make_proof(
+        global_id,
+        seqno,
+        previous_full_id,
+        prev_key_block_seqno,
+        gen_utime,
+        config,
+        signer,
+        true,
+    )
+}
+
+fn make_proof(
+    global_id: i32,
+    seqno: u32,
+    previous_full_id: &BlockId,
+    prev_key_block_seqno: u32,
+    gen_utime: u32,
+    config: &tycho_types::models::BlockchainConfig,
+    signer: &KeyPair,
+    key_block: bool,
+) -> Result<ProofFixture> {
     let mut proof_config = config.clone();
     proof_config.set_global_id(global_id)?;
     let validator_set = proof_config.get_current_validator_set()?;
@@ -826,7 +970,7 @@ fn make_key_proof(
     let mut info = BlockInfo {
         shard: ShardIdent::MASTERCHAIN,
         seqno,
-        key_block: true,
+        key_block,
         gen_utime,
         min_ref_mc_seqno: previous_full_id.seqno,
         prev_key_block_seqno,
@@ -880,7 +1024,14 @@ fn make_key_proof(
             consensus_info: ConsensusInfo {
                 vset_switch_round: 0,
                 prev_vset_switch_round: 0,
-                genesis_info: GenesisInfo::default(),
+                genesis_info: if key_block {
+                    GenesisInfo::default()
+                } else {
+                    GenesisInfo {
+                        start_round: 0,
+                        genesis_millis: (gen_utime as u64) * 1000,
+                    }
+                },
                 prev_shuffle_mc_validators: shuffle,
             },
             signature_count: 1,

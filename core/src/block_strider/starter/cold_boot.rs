@@ -278,6 +278,7 @@ impl StarterInner {
         };
 
         let mut retry_counter = 0usize;
+        let mut failed_batch_counter = 0usize;
         while let Some((requested_key_block, ids)) = ids_rx.recv().await {
             let stream = futures_util::stream::iter(ids)
                 .map(|block_id| {
@@ -289,7 +290,20 @@ impl StarterInner {
                 })
                 .buffered(PARALLEL_REQUESTS);
 
-            let mut proofs = stream.collect::<Vec<_>>().await;
+            let Some(mut proofs) = stream
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+            else {
+                failed_batch_counter += 1;
+                if failed_batch_counter >= MAX_INVALID_KEY_BLOCK_BATCH_RETRIES {
+                    tracing::warn!(%requested_key_block, "too many unavailable key block proofs");
+                    break;
+                }
+                tasks_tx.send(requested_key_block)?;
+                continue;
+            };
             proofs.sort_by_key(|x| *x.id());
 
             // Save previous key block to restart downloading in case of error
@@ -297,6 +311,7 @@ impl StarterInner {
 
             let now_utime = now_sec();
             let mut has_newer = false;
+            let mut invalid_proof = false;
             let proofs_len = proofs.len();
             for (index, proof) in proofs.into_iter().enumerate() {
                 // Verify block proof
@@ -340,15 +355,23 @@ impl StarterInner {
                     }
                     Err(e) => {
                         tracing::warn!("got invalid key block proof: {e:?}");
-
-                        // Restart downloading proofs
-                        tasks_tx.send(*fallback_key_block.handle().id())?;
+                        invalid_proof = true;
                         prev_key_block = fallback_key_block;
-
                         break;
                     }
                 }
             }
+
+            if invalid_proof {
+                failed_batch_counter += 1;
+                if failed_batch_counter >= MAX_INVALID_KEY_BLOCK_BATCH_RETRIES {
+                    tracing::warn!(%requested_key_block, "too many invalid key block proofs");
+                    break;
+                }
+                tasks_tx.send(*prev_key_block.handle().id())?;
+                continue;
+            }
+            failed_batch_counter = 0;
 
             let last_utime = prev_key_block.handle().gen_utime();
             let no_proofs = proofs_len == 0;
@@ -1556,7 +1579,7 @@ async fn download_block_proof_task(
     storage: CoreStorage,
     rpc_client: BlockchainRpcClient,
     block_id: BlockId,
-) -> BlockProofStuffAug {
+) -> Option<BlockProofStuffAug> {
     let block_storage = storage.block_storage();
     let block_handle_storage = storage.block_handle_storage();
 
@@ -1564,11 +1587,10 @@ async fn download_block_proof_task(
     if let Some(handle) = block_handle_storage.load_handle(&block_id)
         && let Ok(proof) = block_storage.load_block_proof(&handle).await
     {
-        return WithArchiveData::loaded(proof);
+        return Some(WithArchiveData::loaded(proof));
     }
 
-    // TODO: add retry count to interrupt infinite loop
-    loop {
+    for _ in 0..MAX_KEY_BLOCK_PROOF_RETRIES {
         let res = rpc_client.get_key_block_proof(&block_id).await;
 
         match res {
@@ -1583,7 +1605,7 @@ async fn download_block_proof_task(
                 match BlockProofStuff::deserialize(&block_id, &data) {
                     Ok(proof) => {
                         handle.accept();
-                        return WithArchiveData::new(proof, data);
+                        return Some(WithArchiveData::new(proof, data));
                     }
                     Err(e) => {
                         tracing::error!(%block_id, "failed to deserialize block proof: {e:?}");
@@ -1599,6 +1621,8 @@ async fn download_block_proof_task(
         // TODO: Backoff
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+
+    None
 }
 
 fn make_shard_state(global_id: i32, shard_ident: ShardIdent, now: u32) -> Result<(BlockId, Bytes)> {
@@ -1649,6 +1673,8 @@ impl InitBlock {
             .pre_check_block_proof()
             .context("Failed to pre check block proof")?;
 
+        anyhow::ensure!(virt_block_info.key_block, "expected a key block proof");
+
         let res = NewBlockMeta {
             is_key_block: virt_block_info.key_block,
             gen_utime: virt_block_info.gen_utime,
@@ -1678,5 +1704,7 @@ impl InitBlock {
 }
 
 const MAX_EMPTY_PROOF_RETRIES: usize = 10;
+const MAX_KEY_BLOCK_PROOF_RETRIES: usize = 10;
+const MAX_INVALID_KEY_BLOCK_BATCH_RETRIES: usize = 3;
 const MAX_PERSISTENT_STATE_RETRIES: usize = 10;
 const MAX_ZEROSTATE_PROOF_RETRIES: usize = 10;
