@@ -24,6 +24,7 @@ import {
   ELECTOR_OP_UPGRADE_CODE,
   ELECTOR_OP_NEW_STAKE,
   ELECTOR_OP_CONFIRM_VSET,
+  ELECTOR_OP_REJECT_VSET,
   ANSWER_TAG_STAKE_REJECTED,
   ANSWER_TAG_CODE_ACCEPTED,
   Elector,
@@ -202,7 +203,7 @@ describe("Elector", () => {
     }
   });
 
-  it("recovers only once from a real config rejection bounce", async () => {
+  it("recovers only once from a real config rejection", async () => {
     const invalid = new ConfigParams(blockchain.config);
     invalid.setVsetSize({ maxValidators: 1000, maxMainValidators: 0, minValidators: 3 });
     blockchain.setConfig(invalid.toCell());
@@ -228,17 +229,18 @@ describe("Elector", () => {
     const configTx = await configContract.receiveMessage(request.outMessages.get(0)!);
     expect(configTx.description.type).toBe("generic");
     expect(configTx.outMessages.size).toBe(1);
-    const bounced = configTx.outMessages.get(0)!;
-    expect(bounced.info.type).toBe("internal");
-    if (bounced.info.type === "internal") expect(bounced.info.bounced).toBe(true);
+    const rejected = configTx.outMessages.get(0)!;
+    expect(rejected.info.type).toBe("internal");
+    if (rejected.info.type === "internal") expect(rejected.info.bounced).toBe(false);
+    expect(rejected.body.beginParse().loadUint(32)).toBe(ELECTOR_OP_REJECT_VSET);
 
     const outsider = address(`-1:${"aa".repeat(32)}`);
     await elector.receiveMessage(simpleInternal({
-      src: outsider, dest: ELECTOR_ADDR, bounced: true,
-      value: toNano(1), body: bounced.body,
+      src: outsider, dest: ELECTOR_ADDR,
+      value: toNano(1), body: rejected.body,
     }));
     expect((await getters(blockchain, elector).getData())?.currentElection?.finished).toBe(true);
-    await elector.receiveMessage(bounced);
+    await elector.receiveMessage(rejected);
     const recovered = await getters(blockchain, elector).getData();
     assert(recovered);
     expect(recovered.currentElection).toBeNull();
@@ -246,7 +248,7 @@ describe("Elector", () => {
     for (const validator of validators) {
       expect(recovered.credits.get(bufferToBigInt(validator.address.hash))).toBe(stake);
     }
-    await elector.receiveMessage(bounced);
+    await elector.receiveMessage(rejected);
     const repeated = await getters(blockchain, elector).getData();
     expect(repeated?.credits.size).toBe(3);
     for (const validator of validators) {
@@ -487,19 +489,23 @@ describe("Elector", () => {
   });
 
   it("retries a failed election on the next tick after governance lowers the validator minimum", async () => {
-    const validators = [0, 1].map((i) =>
+    const initialConfig = new ConfigParams(blockchain.config);
+    initialConfig.setVsetSize({ maxValidators: 1000, maxMainValidators: 100,
+      minValidators: 4 });
+    blockchain.setConfig(initialConfig.toCell());
+    const validators = [0, 1, 2].map((i) =>
       ValidatorAccount.makeStub(address(`-1:${`e${i}`.repeat(32)}`))
     );
     blockchain.now = time(timings.electedFor - timings.electionsBeginBefore + 1);
     const electionId = await startElection({ blockchain, elector });
     await sendStakes({ blockchain, elector, stake: toNano(10000),
-      validators, electionId, count: 2, crypto });
+      validators, electionId, count: 3, crypto });
     blockchain.now = time(timings.electedFor - timings.electionsEndBefore + 1);
     await elector.runTickTock("tick");
     expect((await getters(blockchain, elector).getData())?.currentElection?.failed).toBe(true);
 
     const config = new ConfigParams(blockchain.config);
-    config.setVsetSize({ maxValidators: 1000, maxMainValidators: 100, minValidators: 2 });
+    config.setVsetSize({ maxValidators: 1000, maxMainValidators: 100, minValidators: 3 });
     blockchain.setConfig(config.toCell());
     const tx = await elector.runTickTock("tick");
     const state = await getters(blockchain, elector).getData();

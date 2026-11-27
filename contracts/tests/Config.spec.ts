@@ -13,7 +13,7 @@ import { getSecureRandomBytes, KeyPair, keyPairFromSeed, sign } from "@ton/crypt
 import { TychoExecutor, cryptoWithSignatureId } from "@tychosdk/emulator";
 import { createHash } from "crypto";
 
-import { ELECTOR_OP_CONFIRM_VSET } from "../wrappers/Elector";
+import { ELECTOR_OP_CONFIRM_VSET, ELECTOR_OP_REJECT_VSET } from "../wrappers/Elector";
 import {
   CONFIG_OP_SET_NEXT_VALIDATOR_SET,
   Config,
@@ -228,6 +228,57 @@ describe("Config", () => {
     const customConfig = await getters(blockchain, config).getParams();
     let newData = customConfig.getVsetInfo();
     expect(newData.nextHash).toEqual(bufferToBigInt(newVset.hash()));
+  });
+
+  it.each([2, 254])("rejects a %i-member masterchain subset", async (count) => {
+    blockchain.now = 20;
+    const vset = await makeStubValidatorSet({
+      utimeSince: 21,
+      utimeUntil: 30,
+      validatorCount: count,
+    }).then((value) => beginCell().store(storeValidatorSet(value)).endCell());
+
+    const tx = await config.receiveMessage(simpleInternal({
+      src: ELECTOR_ADDR,
+      dest: CONFIG_ADDR,
+      value: toNano(1),
+      body: beginCell()
+        .storeUint(CONFIG_OP_SET_NEXT_VALIDATOR_SET, 32)
+        .storeUint(0, 64)
+        .storeRef(vset)
+        .endCell(),
+    }));
+    assert(tx.description.type === "generic");
+    expect(tx.description.aborted).toBe(false);
+    expect(tx.outMessages.get(0)!.body.beginParse().loadUint(32))
+      .toBe(ELECTOR_OP_REJECT_VSET);
+    expect((await getters(blockchain, config).getParams()).getVsetInfo().nextHash)
+      .not.toEqual(bufferToBigInt(vset.hash()));
+  });
+
+  it("accepts 254 validators with a 253-member masterchain subset", async () => {
+    blockchain.now = 20;
+    const vset = await makeStubValidatorSet({
+      utimeSince: 21,
+      utimeUntil: 30,
+      validatorCount: 254,
+    });
+    vset.main = 253;
+    const vsetCell = beginCell().store(storeValidatorSet(vset)).endCell();
+    const tx = await config.receiveMessage(simpleInternal({
+      src: ELECTOR_ADDR,
+      dest: CONFIG_ADDR,
+      value: toNano(1),
+      body: beginCell()
+        .storeUint(CONFIG_OP_SET_NEXT_VALIDATOR_SET, 32)
+        .storeUint(0, 64)
+        .storeRef(vsetCell)
+        .endCell(),
+    }));
+    assert(tx.description.type === "generic");
+    expect(tx.description.aborted).toBe(false);
+    expect(tx.outMessages.get(0)!.body.beginParse().loadUint(32))
+      .toBe(ELECTOR_OP_CONFIRM_VSET);
   });
 
   it("rejects forged master actions when the stored public key is zero", async () => {

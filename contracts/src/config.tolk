@@ -671,9 +671,12 @@ fun processSetNextVset(sender: uint256, queryId: int, body: slice) {
 fun checkValidatorSet(vset: cell): bool {
     //NOTE: we dont use lazy here to check whether vset contains unexpected data
     val parsed = ValidatorSet.fromCell(vset);
-    assert(parsed.main > 0, 9);
-    assert(parsed.total >= parsed.main, 9);
-    return parsed.utimeSince > blockchain.now() && parsed.utimeUntil > parsed.utimeSince;
+    val subsetSize = min(parsed.total, parsed.main);
+    return parsed.total >= parsed.main
+        && subsetSize >= 3
+        && subsetSize <= 253
+        && parsed.utimeSince > blockchain.now()
+        && parsed.utimeUntil > parsed.utimeSince;
 }
 
 /// Handles a proposal creation query.
