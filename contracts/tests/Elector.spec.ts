@@ -200,6 +200,29 @@ describe("Elector", () => {
     }
   });
 
+  it("forms elections after the signed 32-bit timestamp boundary", async () => {
+    const boundary = 0x80000000;
+    const config = new ConfigParams(blockchain.config);
+    const vset = await makeStubValidatorSet({
+      utimeSince: boundary,
+      utimeUntil: boundary + timings.electedFor,
+      validatorCount: 3,
+    });
+    config.setCurrentVset(vset);
+    config.setNextVset(null);
+    blockchain.setConfig(config.toCell());
+
+    const validators = [0, 1, 2].map((i) =>
+      ValidatorAccount.makeStub(address(`-1:${`e${i}`.repeat(32)}`))
+    );
+    blockchain.now = boundary + timings.electedFor - timings.electionsBeginBefore + 61;
+    const electionId = await startElection({ blockchain, elector });
+    await sendStakes({ blockchain, elector, stake: toNano(10000),
+      validators, electionId, count: 3, crypto });
+    blockchain.now = boundary + timings.electedFor - timings.electionsEndBefore + 61;
+    await finishElection({ blockchain, elector, electionId });
+  });
+
   it("should run full election cycle", async () => {
     const validators = Array(4)
       .fill(null)

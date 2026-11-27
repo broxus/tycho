@@ -389,7 +389,7 @@ fun ElectionResult.compute(
 
             val key = beginCell() //
                 .storeUint(participant.stake, 128)
-                .storeInt(-participant.time, 32)
+                .storeUint(((1 << 32) - 1) - participant.time, 32)
                 .storeUint(pubkey!, 256)
                 .endCell()
                 .beginParse();
