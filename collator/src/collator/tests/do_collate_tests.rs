@@ -423,6 +423,126 @@ fn test_unified_min_processed_to_calculation_shard() {
     assert_eq!(unified_result, Some(QueueKey::max_for_lt(7)));
 }
 
+#[tokio::test]
+async fn masterchain_external_shared_libraries_are_skipped() -> anyhow::Result<()> {
+    use std::str::FromStr;
+    use std::sync::Arc;
+
+    use tycho_asm_macros::tvmasm;
+    use tycho_block_util::message::ExtMsgRepr;
+    use tycho_executor::{ExecutorParams, ParsedConfig};
+    use tycho_types::boc::Boc;
+    use tycho_types::cell::{Cell, CellBuilder, CellFamily, CellSlice, HashBytes, Lazy};
+    use tycho_types::dict::Dict;
+    use tycho_types::num::Tokens;
+    use tycho_types::prelude::Store;
+
+    use crate::collator::execution_manager::{MessagesExecutor, TransactionResult};
+    use crate::collator::types::{ParsedMessage, PrevData, ShardAccountStuff};
+    use crate::test_utils::prepare_test_storage;
+    use crate::types::McData;
+
+    fn shared_libraries(depth: u16) -> anyhow::Result<Dict<HashBytes, SimpleLib>> {
+        let remaining = 256 - depth;
+        let mut leaf = CellBuilder::new();
+        leaf.store_bit_one()?;
+        leaf.store_bit_one()?;
+        leaf.store_bit_zero()?;
+        leaf.store_uint(remaining as u64, (16 - remaining.leading_zeros()) as u16)?;
+        SimpleLib {
+            root: Cell::empty_cell(),
+            public: false,
+        }
+        .store_into(&mut leaf, Cell::empty_context())?;
+        let mut root = leaf.build()?;
+        for _ in 0..depth {
+            let mut fork = CellBuilder::new();
+            fork.store_bit_zero()?;
+            fork.store_bit_zero()?;
+            fork.store_reference(root.clone())?;
+            fork.store_reference(root)?;
+            root = fork.build()?;
+        }
+        Ok(Dict::from_raw(Some(root)))
+    }
+
+    let (storage, _temp_dir) = prepare_test_storage().await?;
+    let block_id =
+        BlockId::from_str(include_str!("../../../../test/data/first_block_id.txt").trim())?;
+    let state = storage
+        .shard_state_storage()
+        .load_state(block_id.seqno, &block_id)
+        .await?;
+    let mc_data = McData::load_from_state(&state, None, Default::default())?;
+    let (prev, _) = PrevData::build(vec![state], vec![HashBytes::ZERO])?;
+    let config = Arc::new(ParsedConfig::parse(
+        mc_data.config.clone(),
+        mc_data.gen_chain_time as u32,
+    )?);
+    let params = Arc::new(ExecutorParams {
+        libraries: mc_data.libraries.clone(),
+        block_unixtime: mc_data.gen_chain_time as u32,
+        block_lt: mc_data.gen_lt,
+        strict_extra_currency: true,
+        ..Default::default()
+    });
+
+    let mut all_skipped = true;
+    for depth in [16, 20] {
+        let init = StateInit {
+            code: Some(Boc::decode(tvmasm!("ACCEPT"))?),
+            libraries: shared_libraries(depth)?,
+            ..Default::default()
+        };
+        let address = StdAddr::new(-1, *CellBuilder::build_from(&init)?.repr_hash());
+        let info = ExtInMsgInfo {
+            dst: address.clone().into(),
+            ..Default::default()
+        };
+        let cell = CellBuilder::build_from(BaseMessage {
+            info: MsgInfo::ExtIn(info.clone()),
+            init: Some(init.into()),
+            body: CellSlice::default(),
+            layout: None,
+        })?;
+        let admitted = ExtMsgRepr::validate(Boc::encode(&cell))?;
+        assert_eq!(admitted.repr_hash(), cell.repr_hash());
+        let parsed = ParsedMessage::from_ext(info, admitted, true, mc_data.gen_chain_time);
+        let account = ShardAccount {
+            account: Lazy::new(&OptionalAccount(Some(Account {
+                address: address.clone().into(),
+                storage_stat: StorageInfo::default(),
+                last_trans_lt: 1001,
+                balance: Tokens::new(1_000_000_000).into(),
+                state: AccountState::Uninit,
+            })))?,
+            last_trans_hash: HashBytes([0x11; 32]),
+            last_trans_lt: 1000,
+        };
+        let account = Box::new(ShardAccountStuff::new(-1, &address.address, account)?);
+        let mut executor = MessagesExecutor::new(
+            ShardIdent::MASTERCHAIN,
+            mc_data.gen_lt + 1,
+            config.clone(),
+            params.clone(),
+            prev.observable_accounts().clone(),
+            Default::default(),
+        );
+        let started = std::time::Instant::now();
+        let result = executor.execute_ordinary_transaction(account, parsed)?;
+        eprintln!(
+            "shared libraries depth={depth} elapsed={:?}",
+            started.elapsed()
+        );
+        all_skipped &= matches!(result.result, TransactionResult::Skipped(_));
+    }
+    assert!(
+        all_skipped,
+        "shared-library deployments must be skipped before VM execution"
+    );
+    Ok(())
+}
+
 async fn verify_external_block_ratio(message_count: usize) -> anyhow::Result<()> {
     use std::str::FromStr;
     use std::sync::Arc;

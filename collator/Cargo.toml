@@ -80,6 +80,7 @@ tycho-vm = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
+tycho-asm-macros = "0.2.0"
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tycho-block-util = { workspace = true, features = ["test"] }
 tycho-core = { workspace = true, features = ["test"] }
