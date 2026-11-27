@@ -36,6 +36,10 @@ pub fn print_json<T: Serialize>(output: T) -> Result<()> {
     Ok(())
 }
 
+pub fn warn_secret_in_argv() {
+    eprintln!("warning: secret key passed in command-line arguments; use stdin to avoid shell history and process-list exposure");
+}
+
 // TODO: move into types
 pub fn compute_storage_used(account: &Account) -> Result<StorageUsed> {
     let cell = {

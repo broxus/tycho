@@ -1006,7 +1006,10 @@ struct KeyArgs {
 impl KeyArgs {
     fn get_keypair(&self) -> Result<ed25519::KeyPair> {
         let key = match &self.key {
-            Some(key) => key.clone().into_bytes(),
+            Some(key) => {
+                crate::util::warn_secret_in_argv();
+                key.clone().into_bytes()
+            }
             None if std::io::stdin().is_terminal() => {
                 anyhow::bail!("expected a `key` param or an stdin input");
             }

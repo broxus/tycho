@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::io::Write;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::str::FromStr;
@@ -26,6 +27,30 @@ where
 {
     let data = serde_json::to_string_pretty(&value)?;
     std::fs::write(path, data)?;
+    Ok(())
+}
+
+pub fn save_secret_json_to_file<T, P>(value: T, path: P) -> Result<()>
+where
+    T: Serialize,
+    P: AsRef<Path>,
+{
+    let data = serde_json::to_vec_pretty(&value)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.set_len(0)?;
+    file.write_all(&data)?;
     Ok(())
 }
 
