@@ -10,7 +10,7 @@ fn config_admission_keeps_previous_on_invalid_updates() -> anyhow::Result<()> {
     use tycho_crypto::ed25519::{PublicKey, SecretKey};
     use tycho_types::cell::{Cell, CellBuilder, CellFamily, HashBytes};
     use tycho_types::dict::{Dict, build_dict_from_sorted_iter};
-    use tycho_types::num::Tokens;
+    use tycho_types::num::{Tokens, VarUint248};
     use tycho_types::prelude::{Boc, Store};
 
     use super::finalize::admit_config;
@@ -190,6 +190,29 @@ fn config_admission_keeps_previous_on_invalid_updates() -> anyhow::Result<()> {
         admit_config(&previous, Some(oversized_reward), now),
         (previous.clone(), false)
     );
+
+    for target in [VarUint248::from_words(1, 0), VarUint248::from_words(1, 1)] {
+        let mut candidate = previous.clone();
+        candidate.params.set::<ConfigParam7>(&ExtraCurrencyCollection::try_from_iter([(7, target)])?)?;
+        assert_eq!(
+            admit_config(&previous, Some(candidate), now).1,
+            target == VarUint248::from_words(1, 0)
+        );
+    }
+    for amount in [VarUint248::new(1u128 << 64), VarUint248::new((1u128 << 64) + 1)] {
+        let mut candidate = previous.clone();
+        candidate.params.set::<ConfigParam50>(&MintOnceConfig {
+            mint_at: 10,
+            delta: CurrencyCollection {
+                tokens: Tokens::ZERO,
+                other: ExtraCurrencyCollection::try_from_iter([(7, amount)])?,
+            },
+        })?;
+        assert_eq!(
+            admit_config(&previous, Some(candidate), now).1,
+            amount == VarUint248::new(1u128 << 64)
+        );
+    }
 
     let mut oversized_gas = previous.clone();
     let mut gas = oversized_gas.get_gas_prices(true)?;

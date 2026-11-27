@@ -308,7 +308,15 @@ impl BlockchainConfigExt for BlockchainConfig {
                 .get::<ConfigParam7>()
                 .context("config param 7")?
             {
-                target.as_dict().iter().collect::<Result<Vec<_>, _>>()?;
+                for entry in target.as_dict().iter() {
+                    let (_, amount) = entry.context("config param 7")?;
+                    // A target of at most 2^128 plus one 2^64 mint per block
+                    // cannot overflow a 248-bit extra balance for over 2^180 blocks.
+                    anyhow::ensure!(
+                        amount <= tycho_types::num::VarUint248::from_words(1, 0),
+                        "config param 7: extra-currency target exceeds 2^128"
+                    );
+                }
             }
         }
         if self.params.contains::<ConfigParam43>()? {
@@ -341,6 +349,13 @@ impl BlockchainConfigExt for BlockchainConfig {
                 mint.delta.tokens.into_inner() <= 1u128 << 64,
                 "config param 50: one-time native mint exceeds 2^64 nanotokens"
             );
+            for entry in mint.delta.other.as_dict().iter() {
+                let (_, amount) = entry.context("config param 50")?;
+                anyhow::ensure!(
+                    amount <= tycho_types::num::VarUint248::new(1u128 << 64),
+                    "config param 50: one-time extra-currency mint exceeds 2^64"
+                );
+            }
         }
         if let Some(cell) = self.get_raw_cell(StdSlasherParams::ID)? {
             cell.parse::<StdSlasherParams>()
