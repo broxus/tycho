@@ -43,7 +43,7 @@ pub(crate) fn peer_id_from_certificate(cert: &CertificateDer<'_>) -> Result<Peer
 
     fn parse_pubkey(pubkey: &[u8]) -> Option<PeerId> {
         let pubkey: [u8; 32] = pubkey.strip_prefix(PUBKEY_PREFIX)?.try_into().ok()?;
-        tycho_crypto::ed25519::PublicKey::from_bytes(pubkey).map(PeerId::from)
+        tycho_crypto::ed25519::PublicKey::from_bytes_strict(pubkey).map(PeerId::from)
     }
 
     parse_pubkey(cert.as_ref())
@@ -221,5 +221,18 @@ mod tests {
 
         let peer_id = peer_id_from_certificate(cert.end_entity_cert().unwrap()).unwrap();
         assert_eq!(peer_id.as_bytes(), public.as_bytes());
+    }
+
+    #[test]
+    fn weak_certificate_public_keys_are_rejected() {
+        const PUBKEY_PREFIX: &[u8] = &[0x30, 42, 0x30, 5, 6, 3, 43, 101, 112, 0x03, 33, 0];
+
+        let mut identity = [0; 32];
+        identity[0] = 1;
+        for weak_key in [identity, [0; 32]] {
+            let mut certificate = PUBKEY_PREFIX.to_vec();
+            certificate.extend_from_slice(&weak_key);
+            assert!(peer_id_from_certificate(&CertificateDer::from(certificate)).is_err());
+        }
     }
 }

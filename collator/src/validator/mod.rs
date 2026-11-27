@@ -104,7 +104,7 @@ pub struct BriefValidatorDescr {
 
 impl BriefValidatorDescr {
     pub fn from_descr(descr: &IndexedValidatorDescription) -> Result<Self> {
-        let Some(public_key) = PublicKey::from_bytes(descr.public_key.0) else {
+        let Some(public_key) = PublicKey::from_bytes_strict(descr.public_key.0) else {
             anyhow::bail!("invalid validator public key");
         };
 
@@ -114,5 +114,35 @@ impl BriefValidatorDescr {
             weight: descr.weight,
             validator_idx: descr.validator_idx,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tycho_types::models::ValidatorDescription;
+
+    fn indexed(public_key: [u8; 32]) -> IndexedValidatorDescription {
+        IndexedValidatorDescription {
+            desc: ValidatorDescription {
+                public_key: HashBytes(public_key),
+                weight: 1,
+                adnl_addr: None,
+                mc_seqno_since: 0,
+                prev_total_weight: 0,
+            },
+            validator_idx: 0,
+        }
+    }
+
+    #[test]
+    fn brief_validator_rejects_weak_public_keys() {
+        let mut identity = [0; 32];
+        identity[0] = 1;
+        assert!(BriefValidatorDescr::from_descr(&indexed(identity)).is_err());
+        assert!(BriefValidatorDescr::from_descr(&indexed([0; 32])).is_err());
+
+        let strong = PublicKey::from(&tycho_crypto::ed25519::SecretKey::from_bytes([0x42; 32]));
+        assert!(BriefValidatorDescr::from_descr(&indexed(strong.to_bytes())).is_ok());
     }
 }

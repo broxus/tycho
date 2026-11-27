@@ -1132,6 +1132,7 @@ fn load_blockchain_config(mc_state: &ShardStateStuff) -> Option<Arc<LatestBlockc
     match tycho_vm::SmcInfoTonV6::unpack_config_partial(&extra.config.params, now) {
         Ok(unpacked) => {
             let mut modifiers = tycho_vm::BehaviourModifiers::default();
+            modifiers.strict_ed25519_keys = true;
             if let Ok(global_id) = extra.config.params.get_global_id()
                 && let Ok(global) = extra.config.params.get_global_version()
             {

@@ -153,7 +153,7 @@ impl Storage {
             return Err(StorageError::InvalidSignature);
         };
 
-        if !public_key.verify_tl(value, value.signature) {
+        if !public_key.verify_tl_strict(value, value.signature) {
             return Err(StorageError::InvalidSignature);
         }
 

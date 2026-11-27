@@ -868,7 +868,8 @@ async fn prepare_action(
     let mut buffer = [0u8; 32];
     data.load_raw(&mut buffer, 256)
         .context("Failed to get public key")?;
-    let public = ed25519::PublicKey::from_bytes(buffer).context("Invalid config public key")?;
+    let public =
+        ed25519::PublicKey::from_bytes_strict(buffer).context("Invalid config public key")?;
 
     anyhow::ensure!(
         &public == expected_pubkey,

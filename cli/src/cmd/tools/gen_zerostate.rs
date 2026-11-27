@@ -1,6 +1,5 @@
 use std::collections::hash_map;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -113,8 +112,9 @@ fn generate_zerostate(
 struct ZerostateConfig {
     global_id: i32,
 
-    config_public_key: ed25519::PublicKey,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_strict_public_key")]
+    config_public_key: Option<ed25519::PublicKey>,
+    #[serde(default, deserialize_with = "deserialize_strict_public_key")]
     minter_public_key: Option<ed25519::PublicKey>,
 
     config_balance: Tokens,
@@ -128,9 +128,32 @@ struct ZerostateConfig {
     #[serde(with = "serde_account_states")]
     accounts: FastHashMap<HashBytes, OptionalAccount>,
 
+    #[serde(deserialize_with = "deserialize_strict_validator_keys")]
     validators: Vec<ed25519::PublicKey>,
 
     params: BlockchainConfigParams,
+}
+
+fn deserialize_strict_public_key<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<ed25519::PublicKey>, D::Error> {
+    use serde::de::Error;
+    let key = Option::<ed25519::PublicKey>::deserialize(deserializer)?;
+    if key.as_ref().is_some_and(ed25519::PublicKey::is_weak) {
+        return Err(D::Error::custom("invalid or weak public key"));
+    }
+    Ok(key)
+}
+
+fn deserialize_strict_validator_keys<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<ed25519::PublicKey>, D::Error> {
+    use serde::de::Error;
+    let keys = Vec::<ed25519::PublicKey>::deserialize(deserializer)?;
+    if keys.iter().any(ed25519::PublicKey::is_weak) {
+        return Err(D::Error::custom("invalid or weak validator public key"));
+    }
+    Ok(keys)
 }
 
 impl ZerostateConfig {
@@ -230,16 +253,23 @@ impl ZerostateConfig {
                 .params
                 .get_validator_count_params()?
                 .max_main_validators;
+            let total = u16::try_from(self.validators.len())
+                .context("too many genesis validators")?;
+            let main = std::num::NonZeroU16::new(std::cmp::min(total, max_main_validators))
+                .context("genesis validator main count is zero")?;
             let mut validator_set = ValidatorSet {
                 utime_since: now,
                 utime_until: now,
-                main: std::cmp::min(self.validators.len() as u16, max_main_validators)
-                    .try_into()
-                    .unwrap(),
+                main,
                 total_weight: 0,
                 list: Vec::with_capacity(self.validators.len()),
             };
+            let mut validator_keys = FastHashSet::default();
             for pubkey in &self.validators {
+                anyhow::ensure!(
+                    validator_keys.insert(pubkey.to_bytes()),
+                    "duplicate validator public key"
+                );
                 validator_set.list.push(ValidatorDescription {
                     public_key: HashBytes::from(*pubkey.as_bytes()),
                     weight: VALIDATOR_WEIGHT,
@@ -250,7 +280,20 @@ impl ZerostateConfig {
                 validator_set.total_weight += VALIDATOR_WEIGHT;
             }
 
+            validator_set
+                .validate()
+                .context("invalid genesis validator set")?;
+
             self.params.set::<ConfigParam34>(&validator_set)?;
+            let raw = self.params.get_raw_cell(ConfigParam34::ID)?
+                .context("generated validator set is absent")?;
+            ValidatorSet::validate_cell(&raw)
+                .context("invalid generated validator dictionary")?;
+            let parsed = self
+                .params
+                .get::<ConfigParam34>()?
+                .context("failed to parse generated validator set")?;
+            anyhow::ensure!(parsed == validator_set, "validator set roundtrip mismatch");
         }
 
         let mandatory_params = self.params.get::<ConfigParam9>()?.unwrap();
@@ -270,14 +313,15 @@ impl ZerostateConfig {
         let Some(config_address) = self.params.get::<ConfigParam0>()? else {
             anyhow::bail!("config address is not set (param 0)");
         };
-        anyhow::ensure!(
-            &self.config_public_key != zero_public_key(),
-            "config public key is not set"
-        );
+        let config_public_key = self
+            .config_public_key
+            .as_ref()
+            .context("config public key is not set")?;
+        anyhow::ensure!(!config_public_key.is_weak(), "invalid or weak config master key");
         let prev = self.accounts.insert(
             config_address,
             build_config_account(
-                &self.config_public_key,
+                config_public_key,
                 &config_address,
                 self.config_balance,
                 self.config_code.clone(),
@@ -313,23 +357,16 @@ impl ZerostateConfig {
 
         // Minter
         match (&self.minter_public_key, self.params.get::<ConfigParam2>()?) {
-            (Some(public_key), Some(minter_address)) => {
-                anyhow::ensure!(
-                    public_key != zero_public_key(),
-                    "minter public key is invalid"
-                );
-
-                match self.accounts.entry(minter_address) {
-                    hash_map::Entry::Vacant(entry) => {
-                        entry.insert(build_minter_account(public_key, &minter_address)?.into());
-                    }
-                    hash_map::Entry::Occupied(_) => {
-                        anyhow::bail!(
-                            "cannot use `minter_public_key` when custom minter contract is used"
-                        );
-                    }
+            (Some(public_key), Some(minter_address)) => match self.accounts.entry(minter_address) {
+                hash_map::Entry::Vacant(entry) => {
+                    entry.insert(build_minter_account(public_key, &minter_address)?.into());
                 }
-            }
+                hash_map::Entry::Occupied(_) => {
+                    anyhow::bail!(
+                        "cannot use `minter_public_key` when custom minter contract is used"
+                    );
+                }
+            },
             (None, Some(minter_address)) => {
                 if !self.accounts.contains_key(&minter_address) {
                     anyhow::bail!(
@@ -498,7 +535,7 @@ impl Default for ZerostateConfig {
     fn default() -> Self {
         Self {
             global_id: 0,
-            config_public_key: *zero_public_key(),
+            config_public_key: None,
             minter_public_key: None,
             config_balance: Tokens::new(500_000_000_000),
             config_code: None,
@@ -970,9 +1007,69 @@ fn build_minter_account(pubkey: &ed25519::PublicKey, address: &HashBytes) -> Res
     Ok(account)
 }
 
-fn zero_public_key() -> &'static ed25519::PublicKey {
-    static KEY: OnceLock<ed25519::PublicKey> = OnceLock::new();
-    KEY.get_or_init(|| ed25519::PublicKey::from_bytes([0; 32]).unwrap())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_key_fields_reject_weak_keys() {
+        let mut identity = String::from("01");
+        identity.push_str(&"00".repeat(31));
+        let zero = "00".repeat(32);
+
+        for weak_key in [identity, zero] {
+            for field in ["config_public_key", "minter_public_key"] {
+                let mut value = serde_json::to_value(ZerostateConfig::default()).unwrap();
+                value[field] = serde_json::Value::String(weak_key.clone());
+                assert!(serde_json::from_value::<ZerostateConfig>(value).is_err());
+            }
+
+            let mut value = serde_json::to_value(ZerostateConfig::default()).unwrap();
+            value["validators"] =
+                serde_json::Value::Array(vec![serde_json::Value::String(weak_key)]);
+            assert!(serde_json::from_value::<ZerostateConfig>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn validator_set_is_unique_and_roundtrips() {
+        let public_key = ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
+
+        let mut duplicate = ZerostateConfig::default();
+        duplicate.validators = vec![public_key, public_key];
+        assert!(duplicate.prepare_config_params(1).is_err());
+
+        let mut strong = ZerostateConfig::default();
+        strong.validators = vec![public_key];
+        strong.prepare_config_params(1).unwrap();
+        let parsed = strong.params.get::<ConfigParam34>().unwrap().unwrap();
+        assert_eq!(parsed.list.len(), 1);
+        assert_eq!(parsed.list[0].public_key.0, public_key.to_bytes());
+
+        let mut weak = ZerostateConfig::default();
+        weak.validators = vec![ed25519::PublicKey::from_bytes([0; 32]).unwrap()];
+        assert!(weak.prepare_config_params(1).is_err());
+    }
+
+    #[test]
+    fn programmatic_zero_master_key_is_rejected() {
+        let mut config = ZerostateConfig::default();
+        config.config_public_key = Some(ed25519::PublicKey::from_bytes([0; 32]).unwrap());
+        let error = config.add_required_accounts().unwrap_err();
+        assert!(error.to_string().contains("invalid or weak config master key"));
+    }
+
+    #[test]
+    fn config_public_key_uses_explicit_option() {
+        let public_key = ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([0x24; 32]));
+        let mut config = ZerostateConfig::default();
+        assert!(config.config_public_key.is_none());
+
+        config.config_public_key = Some(public_key);
+        let value = serde_json::to_value(&config).unwrap();
+        let decoded: ZerostateConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.config_public_key, Some(public_key));
+    }
 }
 
 mod serde_account_states {
