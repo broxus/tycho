@@ -15,7 +15,7 @@ import {
 import "@ton/test-utils";
 import { compile } from "@ton/blueprint";
 import { KeyPair, keyPairFromSeed, sign } from "@ton/crypto";
-import { TychoExecutor } from "@tychosdk/emulator";
+import { TychoExecutor, cryptoWithSignatureId } from "@tychosdk/emulator";
 import assert from "assert";
 import { createHash } from "crypto";
 
@@ -318,6 +318,29 @@ describe("Config P7 governance regression harness", () => {
     assert(tx.description.computePhase.type === "vm");
     expect(tx.description.computePhase.exitCode).toBe(34);
     expect((await getStoredProposal(proposalHash!))!.voters.size).toBe(0);
+  });
+
+  it("requires the network signature id for internal votes when enabled", async () => {
+    params.setSignatureModifiers({ signatureWithId: true, signatureDomain: false });
+    blockchain.setConfig(params.toCell());
+    const proposal = await createProposal({ paramIdx: 101,
+      paramValue: beginCell().storeUint(1, 8).endCell(), isCritical: false });
+    const unsigned = makeVoteBody(initialRound.keyPairs[0], 0,
+      proposal.hash, initialRound.cell.hash());
+    const bad = await sendVote(unsigned);
+    assert(bad.description.type === "generic");
+    assert(bad.description.computePhase.type === "vm");
+    expect(bad.description.computePhase.exitCode).toBe(34);
+    expect((await getStoredProposal(proposal.hash))!.voters.size).toBe(0);
+
+    const signedData = makeSignedVoteData(0, proposal.hash, initialRound.cell.hash());
+    const signature = cryptoWithSignatureId(params.getGlobalId())
+      .sign(signedData, initialRound.keyPairs[0].secretKey);
+    const body = beginCell().storeUint(CONFIG_OP_VOTE_FOR_PROPOSAL, 32)
+      .storeUint(2, 64).storeBuffer(signature)
+      .storeBuffer(signedData.subarray(0, 38)).endCell();
+    expectNotAborted(await sendVote(body));
+    expect((await getStoredProposal(proposal.hash))!.voters).toEqual(new Set([0]));
   });
 
   it("creates a proposal to remove a non-mandatory config parameter", async () => {

@@ -16,7 +16,7 @@ import {
   keyPairFromSeed,
   sign,
 } from "@ton/crypto";
-import { TychoExecutor } from "@tychosdk/emulator";
+import { TychoExecutor, cryptoWithSignatureId } from "@tychosdk/emulator";
 import {
   PARAM_IDX_SLASHER_PARAMS,
   Slasher,
@@ -253,6 +253,42 @@ describe("Slasher", () => {
       assert(error instanceof EmulationError);
       expect(error.exitCode).toBe(100);
     }
+  });
+
+  it("requires the network signature id for batches when enabled", async () => {
+    const params = new ConfigParams(config);
+    params.setSignatureModifiers({ signatureWithId: true, signatureDomain: false });
+    blockchain.setConfig(params.toCell());
+    blockchain.now = 10_000_000;
+    blockchain.prevBlocks = {
+      lastMcBlocks: [{ workchain: -1, shard: 1n << 63n,
+        seqno: FIRST_MC_SEQNO, rootHash: Buffer.alloc(32),
+        fileHash: Buffer.alloc(32) }],
+      prevKeyBlock: { workchain: -1, shard: 1n << 63n,
+        seqno: 0, rootHash: Buffer.alloc(32),
+        fileHash: Buffer.alloc(32) },
+    };
+    await slasher.runTickTock("tick");
+    const signed = beginCell().storeUint(blockchain.now + 60, 32)
+      .storeUint(SLASHER_OP_SEND_BLOCKS_BATCH, 32)
+      .storeBuffer(currentVsetHash).storeUint(0, 16)
+      .storeRef(SAMPLE_BLOCKS_BATCH).endCell();
+    const send = (signature: Buffer) => slasher.receiveMessage({
+      info: { type: "external-in" as const, dest: SLASHER_ADDR, importFee: 0n },
+      body: beginCell().storeBuffer(signature)
+        .storeSlice(signed.asSlice()).endCell(),
+    });
+    await expect(send(sign(signed.hash(), keypair.secretKey)))
+      .rejects.toMatchObject({ exitCode: 40 });
+    const signature = cryptoWithSignatureId(params.getGlobalId())
+      .sign(signed.hash(), keypair.secretKey);
+    const tx = await send(signature);
+    assert(tx.description.type === "generic");
+    expect(tx.description.aborted).toBe(false);
+    const state = slasher.accountState;
+    assert(state?.type === "active");
+    expect(loadSlasherData(state.state.data!.asSlice())
+      .sentBatches.get(0)!.minSeqno).toBeGreaterThan(0);
   });
 
   it("accepts a maximum-validator batch within external gas limits", async () => {

@@ -10,7 +10,7 @@ import {
 import "@ton/test-utils";
 import { compile } from "@ton/blueprint";
 import { getSecureRandomBytes, KeyPair, keyPairFromSeed, sign } from "@ton/crypto";
-import { TychoExecutor } from "@tychosdk/emulator";
+import { TychoExecutor, cryptoWithSignatureId } from "@tychosdk/emulator";
 import { createHash } from "crypto";
 
 import { ELECTOR_OP_CONFIRM_VSET } from "../wrappers/Elector";
@@ -378,6 +378,28 @@ describe("Config", () => {
     assert(tx.description.type === "generic");
     expect(tx.description.aborted).toBe(false);
     expect((await getters(blockchain, config).getParams()).getRaw(11)).toEqualCell(value);
+  });
+
+  it("requires the network signature id for master messages when enabled", async () => {
+    params.setSignatureModifiers({ signatureWithId: true, signatureDomain: false });
+    blockchain.setConfig(params.toCell());
+    const signed = beginCell().storeUint(0x43665021, 32)
+      .storeUint(0, 32).storeUint(0xffffffff, 32)
+      .storeInt(101, 32)
+      .storeRef(beginCell().storeUint(1, 8).endCell()).endCell();
+    const send = (signature: Buffer) => config.receiveMessage({
+      info: { type: "external-in" as const, dest: CONFIG_ADDR, importFee: 0n },
+      body: beginCell().storeBuffer(signature).storeSlice(signed.asSlice()).endCell(),
+    });
+    await expect(send(sign(signed.hash(), masterKey.secretKey)))
+      .rejects.toMatchObject({ exitCode: 34 });
+    expect((await getters(blockchain, config).getData()).seqno).toBe(0);
+    const signature = cryptoWithSignatureId(params.getGlobalId())
+      .sign(signed.hash(), masterKey.secretKey);
+    const tx = await send(signature);
+    assert(tx.description.type === "generic");
+    expect(tx.description.aborted).toBe(false);
+    expect((await getters(blockchain, config).getData()).seqno).toBe(1);
   });
 });
 
