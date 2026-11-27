@@ -124,7 +124,10 @@ where
         partitions: &FastHashSet<QueuePartitionIdx>,
     ) -> Result<()>;
 
-    /// Remove all data in uncommitted zone
+    /// Remove all data in uncommitted zone.
+    ///
+    /// `partitions` contains partitions that must be processed even when they
+    /// do not currently contain messages.
     fn clear_uncommitted_state(
         &self,
         partitions: &FastHashSet<QueuePartitionIdx>,
@@ -441,7 +444,14 @@ where
     ) -> Result<()> {
         // Take global lock
         let _global_write_guard = self.global_lock.write();
-        self.state.clear_uncommitted(partitions, top_shards)
+
+        // Include every partition that is present in the queue. Discovering
+        // them while holding the global lock keeps the inventory and cleanup
+        // atomic with respect to diff application.
+        let mut stored_partitions = self.state.snapshot().read_queue_partitions()?;
+        stored_partitions.extend(partitions);
+
+        self.state.clear_uncommitted(&stored_partitions, top_shards)
     }
 
     fn load_diff_statistics(

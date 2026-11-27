@@ -14,7 +14,9 @@ use tycho_collator::internal_queue::types::message::{EnqueuedMessage, InternalMe
 use tycho_collator::internal_queue::types::ranges::QueueShardRange;
 use tycho_collator::internal_queue::types::router::PartitionRouter;
 use tycho_collator::internal_queue::types::stats::DiffStatistics;
+use tycho_collator::queue_adapter::{MessageQueueAdapter, MessageQueueAdapterStdImpl};
 use tycho_collator::storage::InternalQueueStorage;
+use tycho_collator::storage::models::{ShardsInternalMessagesKey, StatKey};
 use tycho_collator::storage::snapshot::{AccountStatistics, InternalQueueSnapshot};
 use tycho_collator::types::{TopBlockId, TopBlockIdUpdated};
 use tycho_core::global_config::ZerostateId;
@@ -108,6 +110,171 @@ fn create_stored_object(key: u64, dest_addr: RouterAddr) -> anyhow::Result<Arc<S
         dest,
         src: Default::default(),
     }))
+}
+
+async fn clear_and_replay_partition(
+    partition: QueuePartitionIdx,
+) -> anyhow::Result<(Vec<u64>, Vec<u64>)> {
+    let (ctx, _tmp_dir) = StorageContext::new_temp().await?;
+    let state = QueueStateImplFactory::new(ctx)?;
+    let storage = state.storage.clone();
+    let queue = QueueFactoryStdImpl {
+        zerostate_id: ZerostateId::default(),
+        state,
+        config: QueueConfig {
+            gc_interval: Duration::from_secs(60 * 60),
+        },
+    }
+    .create()?;
+    let adapter = MessageQueueAdapterStdImpl::new(queue);
+
+    let shard = ShardIdent::new_full(0);
+    let block = BlockIdShort { shard, seqno: 1 };
+
+    let old_message = create_stored_object(10, RouterAddr {
+        workchain: 0,
+        account: HashBytes::from([0x11; 32]),
+    })?;
+    let mut old_router = PartitionRouter::default();
+    old_router.insert_dst(old_message.destination(), partition)?;
+    let old_diff = QueueDiffWithMessages {
+        messages: BTreeMap::from([(old_message.key(), old_message)]),
+        processed_to: Default::default(),
+        partition_router: old_router,
+    };
+    let old_stats = DiffStatistics::from_diff(
+        &old_diff,
+        shard,
+        *old_diff.min_message().unwrap(),
+        *old_diff.max_message().unwrap(),
+    );
+    adapter.apply_diff(
+        old_diff,
+        block,
+        &HashBytes::from([0x21; 32]),
+        old_stats,
+        None,
+    )?;
+
+    adapter.clear_uncommitted_state(&[shard])?;
+
+    let collect_lts = || -> anyhow::Result<Vec<u64>> {
+        let snapshot = storage.make_snapshot();
+        let mut iter = snapshot.iter_messages(
+            ShardsInternalMessagesKey::new(partition, shard, QueueKey::MIN),
+            ShardsInternalMessagesKey::new(partition, shard, QueueKey::MAX),
+        );
+        iter.seek_to_first();
+        let mut result = Vec::new();
+        while let Some(message) = iter.next()? {
+            result.push(message.key.internal_message_key.lt);
+        }
+        Ok(result)
+    };
+
+    let after_clear = collect_lts()?;
+    assert!(!adapter.is_diff_exists(&block)?);
+
+    // Replay a different authenticated-history candidate with the same short
+    // block id. No row from the discarded candidate may remain visible.
+    let new_message = create_stored_object(20, RouterAddr {
+        workchain: 0,
+        account: HashBytes::from([0x12; 32]),
+    })?;
+    let mut new_router = PartitionRouter::default();
+    new_router.insert_dst(new_message.destination(), partition)?;
+    let new_diff = QueueDiffWithMessages {
+        messages: BTreeMap::from([(new_message.key(), new_message)]),
+        processed_to: Default::default(),
+        partition_router: new_router,
+    };
+    let new_stats = DiffStatistics::from_diff(
+        &new_diff,
+        shard,
+        *new_diff.min_message().unwrap(),
+        *new_diff.max_message().unwrap(),
+    );
+    adapter.apply_diff(
+        new_diff,
+        block,
+        &HashBytes::from([0x22; 32]),
+        new_stats,
+        None,
+    )?;
+
+    Ok((after_clear, collect_lts()?))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p8_qpart_restart_cleanup_clears_all_stored_partitions() -> anyhow::Result<()> {
+    // Partition 1 is the existing production-path positive control.
+    let p1 = clear_and_replay_partition(QueuePartitionIdx(1)).await?;
+    assert_eq!(p1.0, Vec::<u64>::new());
+    assert_eq!(p1.1, vec![20]);
+
+    // P8-QPART-RESTART-CLEANUP: partitions outside the two default partitions
+    // must be discovered, cleared, and safe for same-seqno alternate replay.
+    let p2 = clear_and_replay_partition(QueuePartitionIdx(2)).await?;
+    assert_eq!(p2.0, Vec::<u64>::new());
+    assert_eq!(p2.1, vec![20]);
+
+    // A statistics row is an independent partition-indexed representation.
+    // Seed one without a message to ensure cleanup does not rely only on the
+    // message table when discovering partitions.
+    let (ctx, _tmp_dir) = StorageContext::new_temp().await?;
+    let state = QueueStateImplFactory::new(ctx)?;
+    let storage = state.storage.clone();
+    let queue: QueueImpl<QueueStateStdImpl, StoredObject> = QueueFactoryStdImpl {
+        zerostate_id: ZerostateId::default(),
+        state,
+        config: QueueConfig {
+            gc_interval: Duration::from_secs(60 * 60),
+        },
+    }
+    .create()?;
+    let adapter = MessageQueueAdapterStdImpl::new(queue);
+    let shard = ShardIdent::new_full(0);
+    let partition = QueuePartitionIdx(2);
+    let dest = RouterAddr {
+        workchain: 0,
+        account: HashBytes::from([0x31; 32]),
+    };
+
+    let mut tx = storage.begin_transaction();
+    tx.insert_statistics(
+        &StatKey {
+            shard_ident: shard,
+            partition,
+            max_message: QueueKey {
+                lt: 10,
+                hash: HashBytes::from([0x32; 32]),
+            },
+            dest,
+        },
+        1,
+    );
+    tx.write()?;
+
+    let collect_stats = || -> anyhow::Result<AccountStatistics> {
+        let mut result = AccountStatistics::default();
+        storage.make_snapshot().collect_stats_in_range(
+            &shard,
+            partition,
+            &QueueKey::MIN,
+            &QueueKey::MAX,
+            &mut result,
+        )?;
+        Ok(result)
+    };
+    assert_eq!(collect_stats()?.get(&dest.to_int_addr()), Some(&1));
+
+    adapter.clear_uncommitted_state(&[shard])?;
+    assert!(collect_stats()?.is_empty());
+
+    // The existing empty-state behavior remains idempotent.
+    adapter.clear_uncommitted_state(&[shard])?;
+
+    Ok(())
 }
 
 fn test_statistics_check_statistics(
