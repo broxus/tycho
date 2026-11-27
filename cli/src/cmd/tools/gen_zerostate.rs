@@ -2360,6 +2360,358 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod launch_flow_test {
+    use super::*;
+    use tycho_executor::{Executor, ExecutorOutput, ExecutorParams, LoadMessage, ParsedConfig};
+    use tycho_types::abi::{AbiValue, AbiVersion, FromAbi, WithAbiType};
+
+    fn executor_params(now: u32) -> ExecutorParams {
+        ExecutorParams {
+            block_unixtime: now,
+            vm_modifiers: tycho_vm::BehaviourModifiers {
+                signature_with_id: Some(-239),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn config_from_account(state: &ShardAccount) -> Result<BlockchainConfig> {
+        let account = state.load_account()?.context("config account is empty")?;
+        crate::util::config::ConfigContract(&account).make_blockchain_config()
+    }
+
+    fn internal<M: LoadMessage>(
+        address: &StdAddr,
+        state: &ShardAccount,
+        message: M,
+        config: &BlockchainConfig,
+        now: u32,
+    ) -> Result<ExecutorOutput> {
+        let parsed = ParsedConfig::parse(config.clone(), now)?;
+        Executor::new(&executor_params(now), &parsed)
+            .begin_ordinary(address, false, message, state)?
+            .commit()
+            .map_err(Into::into)
+    }
+
+    fn tick(
+        address: &StdAddr,
+        state: &ShardAccount,
+        config: &BlockchainConfig,
+        now: u32,
+        kind: TickTock,
+    ) -> Result<ExecutorOutput> {
+        let parsed = ParsedConfig::parse(config.clone(), now)?;
+        Executor::new(&executor_params(now), &parsed)
+            .begin_tick_tock(address, kind, state)?
+            .commit()
+            .map_err(Into::into)
+    }
+
+    fn message(src: &StdAddr, dst: &StdAddr, body: Cell, amount: u128) -> OwnedMessage {
+        OwnedMessage {
+            info: MsgInfo::Int(IntMsgInfo {
+                src: src.clone().into(),
+                dst: dst.clone().into(),
+                value: Tokens::new(amount).into(),
+                bounce: false,
+                ..Default::default()
+            }),
+            init: None,
+            body: body.into(),
+            layout: None,
+        }
+    }
+
+    fn elector_data(state: &ShardAccount) -> Result<crate::util::elector::data::PartialElectorData> {
+        let account = state.load_account()?.context("elector account is empty")?;
+        let AccountState::Active(init) = account.state else {
+            anyhow::bail!("elector is not active");
+        };
+        let data = init.data.context("elector has no data")?;
+        let value = AbiValue::load_partial(
+            &crate::util::elector::data::PartialElectorData::abi_type(),
+            AbiVersion::V2_1,
+            &mut data.as_slice()?,
+        )?;
+        crate::util::elector::data::PartialElectorData::from_abi(value).map_err(Into::into)
+    }
+
+    #[test]
+    fn generated_launch_zerostate_runs_governance_and_election_round() -> Result<()> {
+        const NOW: u32 = 1_700_000_000;
+        const STAKE: u128 = 30_000_000_000_000;
+        let master = ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
+        let validators = (1..=13)
+            .map(|n| ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([n; 32])))
+            .collect::<Vec<_>>();
+        let wallet = StdAddr::new(-1, HashBytes([0xaa; 32]));
+        let mut genesis = ZerostateConfig::default();
+        genesis.global_id = -239;
+        genesis.config_public_key = Some(master.public_key);
+        genesis.minter_public_key = Some(master.public_key);
+        genesis.validators = validators[..4].iter().map(|v| v.public_key).collect();
+        genesis.prepare_config_params(NOW)?;
+        genesis.add_required_accounts()?;
+        let state = genesis.build_masterchain_state(NOW)?;
+        let root = CellBuilder::build_from(&state)?;
+        let state = BocRepr::decode::<ShardStateUnsplit, _>(Boc::encode(&root))?;
+        let config_hash = state.load_custom()?.context("missing config")?.config.address;
+        let config_addr = StdAddr::new(-1, config_hash);
+        let elector_hash = state
+            .load_custom()?
+            .context("missing config")?
+            .config
+            .get_elector_address()?;
+        let elector_addr = StdAddr::new(-1, elector_hash);
+        let accounts = state.load_accounts()?;
+        let (_, mut config_state) = accounts.get(&config_hash)?.context("missing config account")?;
+        let (_, mut elector_state) = accounts.get(&elector_hash)?.context("missing elector account")?;
+        let initial = config_from_account(&config_state)?;
+        let global = initial.get_global_version()?;
+        assert!(global.capabilities.contains(GlobalCapability::CapSignatureWithId));
+        let context = SignatureContext { global_id: -239, capabilities: global.capabilities };
+        assert_eq!(initial.get_validator_count_params()?.max_validators, 400);
+
+        let (master_message, _) = crate::cmd::tools::bc::create_message(
+            0,
+            &config_addr,
+            crate::cmd::tools::bc::Action::SubmitParam {
+                index: 3,
+                value: CellBuilder::build_from(42u32)?,
+            },
+            &master,
+            context,
+            60,
+        )?;
+        let parsed = ParsedConfig::parse(initial.clone(), NOW)?;
+        config_state = Executor::new(&executor_params(NOW), &parsed)
+            .begin_ordinary(
+                &config_addr,
+                true,
+                CellBuilder::build_from(master_message.as_ref())?,
+                &config_state,
+            )?
+            .commit()?
+            .new_state;
+        let changed = config_from_account(&config_state)?;
+        assert_eq!(changed.params.get_raw_cell(3)?, Some(CellBuilder::build_from(42u32)?));
+
+        let raw = crate::util::config::ConfigContract::create_proposal_raw_content(
+            3,
+            Some(CellBuilder::build_from(43u32)?),
+            None,
+        );
+        let proposal_hash = *raw.repr_hash();
+        let body = crate::util::config::ConfigContract::create_proposal_payload(
+            1, 1_000_000, raw, false,
+        );
+        config_state = internal(
+            &config_addr,
+            &config_state,
+            message(&wallet, &config_addr, body, 10_000_000_000),
+            &changed,
+            NOW,
+        )?.new_state;
+        for (index, validator) in validators[..4].iter().enumerate() {
+            let account = config_state.load_account()?.context("missing config account")?;
+            let proposal = crate::util::config::ConfigContract(&account)
+                .get_proposal(&proposal_hash)?
+                .context("proposal disappeared before quorum")?;
+            let vote = crate::util::config::ConfigContract::create_vote_payload(
+                index as u64 + 2,
+                index as u16,
+                &proposal_hash,
+                &proposal.vset_id,
+                proposal.instance_id,
+                validator,
+                context,
+            );
+            config_state = internal(
+                &config_addr,
+                &config_state,
+                message(&wallet, &config_addr, vote, 1_000_000_000),
+                &changed,
+                NOW + 1,
+            )?.new_state;
+        }
+        let account = config_state.load_account()?.context("missing config account")?;
+        let proposal = crate::util::config::ConfigContract(&account)
+            .get_proposal(&proposal_hash)?
+            .context("proposal disappeared after first round")?;
+        assert_eq!(proposal.wins, 1);
+
+        elector_state = tick(&elector_addr, &elector_state, &changed, NOW, TickTock::Tick)?.new_state;
+        let first = elector_data(&elector_state)?.current_election.context("no election")?.0;
+        for validator in &validators {
+            let (body, amount) = crate::cmd::elect::make_test_stake_message(
+                &elector_addr, &wallet, validator, first.elect_at, STAKE, context,
+            );
+            elector_state = internal(
+                &elector_addr,
+                &elector_state,
+                message(&wallet, &elector_addr, body, amount),
+                &changed,
+                NOW + 1,
+            )?.new_state;
+        }
+        assert_eq!(elector_data(&elector_state)?.current_election.unwrap().0.members.len(), 13);
+        let finish = tick(
+            &elector_addr, &elector_state, &changed, first.elect_close, TickTock::Tick,
+        )?;
+        let next_message = finish.transaction_meta.out_msgs.first().context("no new vset message")?.clone();
+        elector_state = finish.new_state;
+        config_state = internal(
+            &config_addr, &config_state, next_message, &changed, first.elect_close,
+        )?.new_state;
+        let with_next = config_from_account(&config_state)?;
+        let next = with_next.params.get::<ConfigParam36>()?.context("no next vset")?;
+        assert_eq!(next.list.len(), 13);
+        elector_state = tick(
+            &elector_addr, &elector_state, &with_next, first.elect_close + 1, TickTock::Tick,
+        )?.new_state;
+        assert!(elector_data(&elector_state)?.current_election.is_none());
+        config_state = tick(
+            &config_addr, &config_state, &with_next, next.utime_since, TickTock::Tock,
+        )?.new_state;
+        let rotated = config_from_account(&config_state)?;
+        let rotated_vset = rotated.params.get::<ConfigParam34>()?.unwrap();
+        assert_eq!(rotated_vset.list.len(), 13);
+
+        for (index, description) in rotated_vset.list.iter().enumerate() {
+            let validator = validators
+                .iter()
+                .find(|key| key.public_key.to_bytes() == description.public_key.0)
+                .context("elected validator key not found")?;
+            let account = config_state.load_account()?.context("missing config account")?;
+            let Some(proposal) = crate::util::config::ConfigContract(&account)
+                .get_proposal(&proposal_hash)? else {
+                    break;
+                };
+            let vset_id = *rotated.params.get_raw_cell(34)?.unwrap().repr_hash();
+            let vote = crate::util::config::ConfigContract::create_vote_payload(
+                index as u64 + 20,
+                index as u16,
+                &proposal_hash,
+                &vset_id,
+                proposal.instance_id,
+                validator,
+                context,
+            );
+            config_state = internal(
+                &config_addr,
+                &config_state,
+                message(&wallet, &config_addr, vote, 1_000_000_000),
+                &rotated,
+                next.utime_since + 1,
+            )?.new_state;
+        }
+        let accepted = config_from_account(&config_state)?;
+        let account = config_state.load_account()?.context("missing config account")?;
+        let pending = crate::util::config::ConfigContract(&account).get_proposal(&proposal_hash)?;
+        anyhow::ensure!(
+            accepted.params.get_raw_cell(3)? == Some(CellBuilder::build_from(43u32)?),
+            "proposal not accepted after second vset: {pending:?}"
+        );
+        assert!(crate::util::config::ConfigContract(&account).get_proposal(&proposal_hash)?.is_none());
+
+        let first_past = elector_data(&elector_state)?
+            .past_elections
+            .get(&first.elect_at)
+            .context("first frozen round is missing")?
+            .unfreeze_at;
+        let second_start = next.utime_until - accepted.get_election_timings()?.elections_start_before;
+        elector_state = tick(
+            &elector_addr, &elector_state, &accepted, second_start, TickTock::Tick,
+        )?.new_state;
+        let second = elector_data(&elector_state)?
+            .current_election
+            .context("second election did not start")?
+            .0;
+        for validator in &validators {
+            let (body, amount) = crate::cmd::elect::make_test_stake_message(
+                &elector_addr, &wallet, validator, second.elect_at, STAKE, context,
+            );
+            elector_state = internal(
+                &elector_addr,
+                &elector_state,
+                message(&wallet, &elector_addr, body, amount),
+                &accepted,
+                second_start + 1,
+            )?.new_state;
+        }
+        let finish = tick(
+            &elector_addr, &elector_state, &accepted, second.elect_close, TickTock::Tick,
+        )?;
+        let next_message = finish.transaction_meta.out_msgs.first().context("no second vset message")?.clone();
+        elector_state = finish.new_state;
+        config_state = internal(
+            &config_addr, &config_state, next_message, &accepted, second.elect_close,
+        )?.new_state;
+        let with_second_next = config_from_account(&config_state)?;
+        let second_next = with_second_next.params.get::<ConfigParam36>()?.context("no second next vset")?;
+        elector_state = tick(
+            &elector_addr, &elector_state, &with_second_next, second.elect_close + 1, TickTock::Tick,
+        )?.new_state;
+        assert!(elector_data(&elector_state)?.current_election.is_none());
+        config_state = tick(
+            &config_addr,
+            &config_state,
+            &with_second_next,
+            second_next.utime_since,
+            TickTock::Tock,
+        )?.new_state;
+        let second_rotated = config_from_account(&config_state)?;
+        assert!(second_rotated.params.get::<ConfigParam36>()?.is_none());
+        elector_state = tick(
+            &elector_addr,
+            &elector_state,
+            &second_rotated,
+            second_next.utime_since + 1,
+            TickTock::Tick,
+        )?.new_state;
+        let unfreeze_at = elector_data(&elector_state)?
+            .past_elections
+            .get(&first.elect_at)
+            .context("first frozen round disappeared before unfreeze")?
+            .unfreeze_at;
+        assert!(unfreeze_at >= first_past);
+        for _ in 0..4 {
+            elector_state = tick(
+                &elector_addr,
+                &elector_state,
+                &second_rotated,
+                unfreeze_at + 1,
+                TickTock::Tick,
+            )?.new_state;
+        }
+        let unfrozen = elector_data(&elector_state)?;
+        anyhow::ensure!(
+            !unfrozen.past_elections.contains_key(&first.elect_at),
+            "first round still frozen: active_id={}, past={:?}, unfreeze_at={}, now={}",
+            unfrozen.active_id,
+            unfrozen.past_elections,
+            unfreeze_at,
+            unfreeze_at + 1
+        );
+        assert!(unfrozen.credits.contains_key(&wallet.address));
+        let (body, amount) = crate::cmd::elect::make_test_recover_message(&elector_addr);
+        let recovered = internal(
+            &elector_addr,
+            &elector_state,
+            message(&wallet, &elector_addr, body, amount),
+            &second_rotated,
+            unfreeze_at + 2,
+        )?;
+        elector_state = recovered.new_state;
+        assert!(!recovered.transaction_meta.out_msgs.is_empty());
+        assert!(!elector_data(&elector_state)?.credits.contains_key(&wallet.address));
+        Ok(())
+    }
+}
+
 mod serde_account_states {
     use serde::de::Deserializer;
     use serde::ser::{SerializeMap, Serializer};
