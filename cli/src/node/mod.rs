@@ -180,8 +180,11 @@ impl Node {
             .context("failed to load masterchain boot state")?;
 
         let boot_config = &mc_state.state_extra()?.config;
-        validate_config_candidate(boot_config, None, mc_state.as_ref().gen_utime)
-            .context("invalid masterchain boot configuration")?;
+        validate_boot_config(
+            boot_config,
+            mc_state.as_ref().gen_utime,
+            *last_block_id == base.global_config.zerostate.as_block_id(),
+        )?;
 
         {
             let current_validator_set = mc_state.config_params()?.get_current_validator_set()?;
@@ -404,6 +407,35 @@ impl Node {
         }
 
         Ok(())
+    }
+}
+
+fn validate_boot_config(
+    config: &BlockchainConfig,
+    gen_utime: u32,
+    is_zerostate: bool,
+) -> Result<()> {
+    if let Err(error) = validate_config_candidate(config, None, gen_utime) {
+        if is_zerostate {
+            anyhow::bail!("invalid masterchain zerostate configuration: {error:#}");
+        }
+        tracing::error!("invalid configuration in chain-produced boot state: {error:#}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod boot_config_tests {
+    use super::*;
+    use tycho_types::prelude::HashBytes;
+
+    #[test]
+    fn invalid_zerostate_stops_boot_but_later_state_does_not() {
+        let mut config = BlockchainConfig::new_empty(HashBytes::ZERO);
+        config.address = HashBytes([1; 32]);
+        let error = validate_boot_config(&config, 1_700_000_000, true).unwrap_err();
+        assert!(error.to_string().contains("config address mismatch"), "{error:#}");
+        assert!(validate_boot_config(&config, 1_700_000_000, false).is_ok());
     }
 }
 
