@@ -39,17 +39,22 @@ pub struct Cmd {
 
     #[clap(short, long)]
     force: bool,
+
+    /// Allow config/elector code other than the embedded audited binaries.
+    #[clap(long)]
+    i_know_what_i_am_doing: bool,
 }
 
 impl Cmd {
     pub fn run(self) -> Result<()> {
         match self.init_config {
             Some(path) => write_default_config(&path, self.force),
-            None => generate_zerostate(
+            None => generate_zerostate_with_overrides(
                 &self.config.unwrap(),
                 &self.output.unwrap(),
                 self.now.unwrap_or_else(tycho_util::time::now_sec),
                 self.force,
+                self.i_know_what_i_am_doing,
             ),
         }
     }
@@ -75,6 +80,16 @@ fn generate_zerostate(
     now: u32,
     force: bool,
 ) -> Result<()> {
+    generate_zerostate_with_overrides(config_path, output_path, now, force, false)
+}
+
+fn generate_zerostate_with_overrides(
+    config_path: &PathBuf,
+    output_path: &PathBuf,
+    now: u32,
+    force: bool,
+    allow_unaudited_code: bool,
+) -> Result<()> {
     if output_path.exists() && !force {
         anyhow::bail!("output file already exists, use --force to overwrite");
     }
@@ -89,6 +104,18 @@ fn generate_zerostate(
         config.global_id != 0,
         "global_id must be an explicitly chosen nonzero network identifier"
     );
+    check_code_override(
+        "config_code",
+        config.config_code.as_ref(),
+        include_bytes!("../../../res/config_code.boc"),
+        allow_unaudited_code,
+    )?;
+    check_code_override(
+        "elector_code",
+        config.elector_code.as_ref(),
+        include_bytes!("../../../res/elector_code.boc"),
+        allow_unaudited_code,
+    )?;
 
     config
         .prepare_config_params(now)
@@ -141,6 +168,32 @@ fn generate_zerostate(
     });
 
     print_json(hashes)
+}
+
+fn check_code_override(
+    name: &str,
+    override_code: Option<&Cell>,
+    embedded_boc: &[u8],
+    allow_unaudited_code: bool,
+) -> Result<()> {
+    let Some(override_code) = override_code else {
+        return Ok(());
+    };
+    let embedded = Boc::decode(embedded_boc)?;
+    if override_code.repr_hash() != embedded.repr_hash() {
+        anyhow::ensure!(
+            allow_unaudited_code,
+            "{name} code root {} differs from embedded audited root {}; pass \
+             --i-know-what-i-am-doing to override",
+            override_code.repr_hash(),
+            embedded.repr_hash()
+        );
+        eprintln!(
+            "warning: overriding {name} with unaudited code root {}",
+            override_code.repr_hash()
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -2092,6 +2145,33 @@ mod tests {
         std::fs::write(&input, serde_json::to_vec(&value)?)?;
         let error = generate_zerostate(&input, &output, 1, false).unwrap_err();
         assert!(format!("{error:#}").contains("global_id"), "{error:#}");
+        assert!(!output.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn code_overrides_require_an_explicit_unaudited_choice() -> Result<()> {
+        let changed = Cell::empty_cell();
+        for (name, embedded) in [
+            ("config_code", include_bytes!("../../../res/config_code.boc").as_slice()),
+            ("elector_code", include_bytes!("../../../res/elector_code.boc").as_slice()),
+        ] {
+            let original = Boc::decode(embedded)?;
+            check_code_override(name, Some(&original), embedded, false)?;
+            let error = check_code_override(name, Some(&changed), embedded, false).unwrap_err();
+            assert!(error.to_string().contains("--i-know-what-i-am-doing"));
+            check_code_override(name, Some(&changed), embedded, true)?;
+        }
+
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("config.json");
+        let output = temp.path().join("zerostate.boc");
+        let mut config = ZerostateConfig::default();
+        config.global_id = -239;
+        config.config_code = Some(changed);
+        std::fs::write(&input, serde_json::to_vec(&config)?)?;
+        let error = generate_zerostate(&input, &output, 1, false).unwrap_err();
+        assert!(error.to_string().contains("config_code"), "{error:#}");
         assert!(!output.exists());
         Ok(())
     }
