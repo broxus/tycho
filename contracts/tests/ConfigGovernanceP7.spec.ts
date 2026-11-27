@@ -22,6 +22,7 @@ import { createHash } from "crypto";
 import {
   Config,
   loadConfigData,
+  makeSignedProposalVoteData,
   storeConfigData,
 } from "../wrappers/Config";
 import { ELECTOR_OP_CONFIRM_VSET } from "../wrappers/Elector";
@@ -37,7 +38,6 @@ import {
 const CONFIG_OP_SET_NEXT_VALIDATOR_SET = 0x4e565354;
 const CONFIG_OP_CREATE_PROPOSAL = 0x6e565052;
 const CONFIG_OP_VOTE_FOR_PROPOSAL = 0x566f7465;
-const SIGNED_PROPOSAL_VOTE_TAG = 0x566f7445;
 
 const ANSWER_TAG_VOTE_PROCESSED = 0xd6745240;
 const ANSWER_TAG_PROPOSAL_CREATED = 0xee565052;
@@ -615,7 +615,7 @@ describe("Config P7 governance regression harness", () => {
       second.hash, initialRound.cell.hash())));
   });
 
-  it("invalidates old signatures when a proposal expiry is extended", async () => {
+  it("keeps an in-flight vote valid when a proposal expiry is extended", async () => {
     const value = beginCell().storeUint(9, 8).endCell();
     const first = await createProposal({ paramIdx: 101,
       paramValue: value, isCritical: false });
@@ -630,12 +630,10 @@ describe("Config P7 governance regression harness", () => {
     const newDomain = voteDomains.get(first.hash.toString("hex"))!;
     expect(newDomain.instanceId).toBe(oldDomain.instanceId);
     expect(newDomain.expireAt).toBeGreaterThan(oldDomain.expireAt);
-    const replay = await sendVote(oldVote);
-    assert(replay.description.type === "generic");
-    assert(replay.description.computePhase.type === "vm");
-    expect(replay.description.computePhase.exitCode).toBe(34);
-    expectNotAborted(await sendVote(makeVoteBody(initialRound.keyPairs[0], 0,
-      first.hash, initialRound.cell.hash())));
+    const vote = await sendVote(oldVote);
+    expectNotAborted(vote);
+    expect(responseTag(vote)).toBe(ANSWER_TAG_VOTE_PROCESSED + VOTE_ACCEPTED);
+    expect((await getStoredProposal(first.hash))!.voters.size).toBe(1);
   });
 
   it("removes and restores the master key through critical proposals", async () => {
@@ -875,14 +873,8 @@ function makeSignedVoteData(
 ): Buffer {
   const domain = voteDomains.get(proposalHash.toString("hex"));
   assert(domain != null);
-  const signedData = Buffer.alloc(4 + 2 + 32 + 32 + 8 + 4);
-  signedData.writeUInt32BE(SIGNED_PROPOSAL_VOTE_TAG, 0);
-  signedData.writeUInt16BE(validatorIdx, 4);
-  proposalHash.copy(signedData, 6);
-  vsetHash.copy(signedData, 38);
-  signedData.writeBigUInt64BE(domain.instanceId, 70);
-  signedData.writeUInt32BE(domain.expireAt, 78);
-  return signedData;
+  return makeSignedProposalVoteData(validatorIdx, proposalHash, vsetHash,
+    domain.instanceId);
 }
 
 function makeKeyPair(seedByte: number): KeyPair {

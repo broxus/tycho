@@ -924,7 +924,6 @@ fun processVoteForProposal(sender: address, queryId: int, body: slice) {
         .storeUint(signed.proposalHash, 256)
         .storeUint(currentVsetId, 256)
         .storeUint(proposal.instanceId, 64)
-        .storeUint(proposal.expireAt, 32)
         .endCell()
         .beginParse();
 

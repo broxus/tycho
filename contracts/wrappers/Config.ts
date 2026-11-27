@@ -332,6 +332,23 @@ export type ParsedConfigProposal = {
   wins: number;
 };
 
+// Expiry is checked against proposal state, not included in a validator's signature.
+export function makeSignedProposalVoteData(
+  validatorIdx: number,
+  proposalHash: Buffer,
+  vsetHash: Buffer,
+  instanceId: bigint,
+): Buffer {
+  assert(proposalHash.length === 32 && vsetHash.length === 32);
+  const data = Buffer.alloc(4 + 2 + 32 + 32 + 8);
+  data.writeUInt32BE(0x566f7445, 0);
+  data.writeUInt16BE(validatorIdx, 4);
+  proposalHash.copy(data, 6);
+  vsetHash.copy(data, 38);
+  data.writeBigUInt64BE(instanceId, 70);
+  return data;
+}
+
 function readProposal(reader: TupleReader): ParsedConfigProposal {
   const expireAt = reader.readNumber();
   const instanceId = reader.readBigNumber();
