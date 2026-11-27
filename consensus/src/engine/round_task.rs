@@ -53,7 +53,6 @@ impl RoundTaskState {
             &self.downloader,
             head,
             round_ctx,
-            #[cfg(feature = "mock-feedback")]
             &self.top_known_anchor,
         );
     }

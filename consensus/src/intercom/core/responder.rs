@@ -8,7 +8,7 @@ use tycho_util::metrics::HistogramGuard;
 
 use crate::dag::DagHead;
 use crate::effects::{AltFormat, Ctx, RoundCtx};
-use crate::engine::round_watch::{Consensus, RoundWatch};
+use crate::engine::round_watch::{Consensus, RoundWatch, TopKnownAnchor};
 use crate::intercom::broadcast::Signer;
 use crate::intercom::core::bcast_rate_limit::BcastReceiverLimits;
 use crate::intercom::core::download_rate_limit::UploaderLimits;
@@ -40,8 +40,7 @@ struct ResponderState {
     consensus_round: RoundWatch<Consensus>,
     peer_schedule: PeerSchedule,
     downloader: Downloader,
-    #[cfg(feature = "mock-feedback")]
-    top_known_anchor: RoundWatch<crate::engine::round_watch::TopKnownAnchor>,
+    top_known_anchor: RoundWatch<TopKnownAnchor>,
 }
 
 impl Responder {
@@ -55,9 +54,7 @@ impl Responder {
         downloader: &Downloader,
         head: &DagHead,
         round_ctx: &RoundCtx,
-        #[cfg(feature = "mock-feedback")] top_known_anchor: &RoundWatch<
-            crate::engine::round_watch::TopKnownAnchor,
-        >,
+        top_known_anchor: &RoundWatch<TopKnownAnchor>,
     ) {
         let state = ResponderState {
             broadcast_filter: BroadcastFilter::default(),
@@ -68,7 +65,6 @@ impl Responder {
             consensus_round: consensus_round.clone(),
             peer_schedule: peer_schedule.clone(),
             downloader: downloader.clone(),
-            #[cfg(feature = "mock-feedback")]
             top_known_anchor: top_known_anchor.clone(),
         };
         let old = self.0.swap(Some(Arc::new(ResponderInner {
@@ -280,6 +276,8 @@ impl ResponderInner {
                     &state.downloader,
                     head,
                     round_ctx,
+                    state.top_known_anchor.get(),
+                    &state.moderator,
                 );
                 // notify Collector after max consensus round is updated
                 if reached_threshold && state.consensus_round.set_max(round) {

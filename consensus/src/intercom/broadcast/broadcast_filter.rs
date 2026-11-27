@@ -1,7 +1,8 @@
 use std::cmp;
 use std::fmt::{Display, Formatter};
-use std::sync::atomic::AtomicU16;
+use std::sync::atomic::{AtomicU16, AtomicU32};
 use std::sync::{Arc, atomic};
+use std::time::{Duration, Instant};
 
 use tycho_network::PeerId;
 use tycho_util::FastDashMap;
@@ -13,6 +14,7 @@ use crate::effects::{AltFormat, Ctx, RoundCtx};
 use crate::engine::{ConsensusConfigExt, NodeConfig};
 use crate::intercom::{Downloader, PeerSchedule};
 use crate::models::{Digest, EvidenceSigError, PeerCount, Point, PointId, Round};
+use crate::moderator::{JournalNetworkEvent, Moderator};
 use crate::storage::MempoolStore;
 
 #[derive(Default)]
@@ -20,6 +22,8 @@ pub struct BroadcastFilter {
     /// very much like DAG structure, but without dependency check;
     /// just to determine reliably that consensus advanced without current node;
     by_round: FastDashMap<Round, ByRoundItem>,
+    far_future_reported_at: FastDashMap<PeerId, Instant>,
+    cache_floor: AtomicU32,
 }
 
 struct ByRoundItem {
@@ -135,9 +139,46 @@ impl BroadcastFilter {
         downloader: &Downloader,
         head: &DagHead,
         round_ctx: &RoundCtx,
+        top_known_anchor: Round,
+        moderator: &Moderator,
     ) -> bool {
         let _task_time = HistogramGuard::begin("tycho_mempool_bf_add_time");
         let id = point.info().id();
+
+        let window = NodeConfig::get().cache_future_broadcasts_rounds;
+        let future_ceiling = (head.next().round() + window).max(
+            top_known_anchor + round_ctx.conf().consensus.max_consensus_lag_rounds.get() + window,
+        );
+        if id.round > future_ceiling {
+            let now = Instant::now();
+            let mut first_report = false;
+            let mut last = self
+                .far_future_reported_at
+                .entry(id.author)
+                .or_insert_with(|| {
+                    first_report = true;
+                    now
+                });
+            if first_report || now.duration_since(*last) >= Duration::from_secs(24 * 60 * 60) {
+                *last = now;
+                moderator.report(JournalNetworkEvent::FarFutureBroadcast(*id));
+            }
+            return false;
+        }
+
+        // A lagging node needs only the recent network history when its DAG resets near TKA.
+        let cache_floor = top_known_anchor - round_ctx.conf().consensus.max_total_rounds();
+        if id.round > head.next().round() && id.round < cache_floor {
+            return false;
+        }
+        if self
+            .cache_floor
+            .fetch_max(cache_floor.0, atomic::Ordering::Relaxed)
+            < cache_floor.0
+        {
+            self.by_round
+                .retain(|&round, _| round >= cache_floor || round <= head.next().round());
+        }
 
         // have to cache every point when the node lags behind consensus;
         let prune_after = head.next().round() + NodeConfig::get().cache_future_broadcasts_rounds;
@@ -251,10 +292,13 @@ impl BroadcastFilter {
                     .or_insert_with(|| ByRoundItem {
                         flush_dag_round: None,
                         peer_count,
-                        by_author: Arc::new(FastDashMap::with_capacity_and_hasher(
-                            peer_count.full(),
-                            Default::default(),
-                        )),
+                        by_author: Arc::new(
+                            FastDashMap::with_capacity_and_hasher_and_shard_amount(
+                                0,
+                                Default::default(),
+                                2,
+                            ),
+                        ),
                         by_author_len: AtomicU16::default(),
                     })
                     .downgrade(),
@@ -575,5 +619,201 @@ impl Display for CleanCounter {
             write!(f, "{} items in {} rounds ", self.items, self.rounds)?;
             write!(f, "in [{} ..= {}]", self.min.0, self.max.0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::array;
+
+    use tycho_crypto::ed25519::{KeyPair, SecretKey};
+
+    use super::*;
+    use crate::dag::DagFront;
+    use crate::effects::EngineCtx;
+    use crate::engine::lifecycle::FixHistoryFlag;
+    use crate::models::{AnchorLink, PointData, PointRole, UnixTime};
+    use crate::moderator::{JournalAction, Moderator};
+    use crate::test_utils;
+
+    fn signed_point(keypair: &KeyPair, round: Round, conf: &crate::engine::MempoolConfig) -> Point {
+        let author = PeerId::from(keypair.public_key);
+        Point::new(
+            keypair,
+            author,
+            round,
+            &[],
+            PointData {
+                includes: Default::default(),
+                witness: Default::default(),
+                evidence: Default::default(),
+                anchor_proof: AnchorLink::random(),
+                anchor_trigger: AnchorLink::random(),
+                role: PointRole::Regular,
+                time: UnixTime::now(),
+                anchor_time: UnixTime::now(),
+            },
+            conf,
+        )
+    }
+
+    #[tokio::test]
+    async fn cache_keeps_a_verified_round_beyond_the_local_history_window() {
+        let peers: [(PeerId, Arc<KeyPair>); 4] = array::from_fn(|i| {
+            let keys = KeyPair::from(&SecretKey::from_bytes([i as u8; 32]));
+            (PeerId::from(keys.public_key), Arc::new(keys))
+        });
+        let conf = test_utils::default_test_config();
+        let (schedule, downloader, genesis, engine_ctx): (_, _, _, EngineCtx) =
+            test_utils::make_engine_parts(&conf, &peers, peers[0].1.clone());
+        let (mut front, _) = DagFront::new(
+            genesis.info().id(),
+            FixHistoryFlag(false),
+            &schedule,
+            engine_ctx.conf(),
+        );
+        let initial_ctx = RoundCtx::new(&engine_ctx, front.top().round());
+        front.fill_to_top(front.top().round().next(), &schedule, &initial_ctx);
+        let head = front.head(&schedule);
+        let round_ctx = RoundCtx::new(&engine_ctx, head.next().round());
+        let far_round = head.next().round() + round_ctx.conf().consensus.max_total_rounds() * 2;
+        let id = PointId {
+            round: far_round,
+            ..*genesis.info().id()
+        };
+        let filter = BroadcastFilter::default();
+        let store = MempoolStore::no_read_stub();
+        filter.cache(
+            &id,
+            true,
+            &CachedItem::OkPruned(id.digest),
+            PeerCount::try_from(peers.len()).unwrap(),
+            &store,
+            &downloader,
+            &head,
+            &round_ctx,
+        );
+        assert!(filter.has_point(far_round, &id.author));
+    }
+
+    #[tokio::test]
+    async fn signed_far_future_broadcasts_do_not_allocate_rounds() {
+        let peers: [(PeerId, Arc<KeyPair>); 4] = array::from_fn(|i| {
+            let keys = KeyPair::from(&SecretKey::from_bytes([i as u8; 32]));
+            (PeerId::from(keys.public_key), Arc::new(keys))
+        });
+        let conf = test_utils::default_test_config();
+        let (schedule, downloader, genesis, engine_ctx) =
+            test_utils::make_engine_parts(&conf, &peers, peers[0].1.clone());
+        let (mut front, _) = DagFront::new(
+            genesis.info().id(),
+            FixHistoryFlag(false),
+            &schedule,
+            engine_ctx.conf(),
+        );
+        let initial_ctx = RoundCtx::new(&engine_ctx, front.top().round());
+        front.fill_to_top(front.top().round().next(), &schedule, &initial_ctx);
+        let head = front.head(&schedule);
+        let round_ctx = RoundCtx::new(&engine_ctx, head.next().round());
+        let filter = BroadcastFilter::default();
+        let store = MempoolStore::no_read_stub();
+        let moderator = Moderator::new_stub();
+        let _ = crate::moderator::take_stub_reports();
+        let start = head.next().round() + 1_000_000_u32;
+
+        for i in 0..128_u32 {
+            let point = signed_point(&peers[1].1, start + i, &conf.conf);
+            let parsed = Point::parse(point.serialized().to_vec())
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            filter.add_check_threshold(
+                parsed,
+                None,
+                &store,
+                &schedule,
+                &downloader,
+                &head,
+                &round_ctx,
+                head.next().round(),
+                &moderator,
+            );
+        }
+        assert_eq!(filter.by_round.len(), 0);
+        let allocated_buckets: usize = filter
+            .by_round
+            .iter()
+            .map(|item| item.by_author.capacity())
+            .sum();
+        assert_eq!(allocated_buckets, 0);
+        let reports = crate::moderator::take_stub_reports();
+        assert_eq!(reports.len(), 1);
+        assert!(
+            reports
+                .iter()
+                .all(|(_, action)| matches!(action, JournalAction::Store))
+        );
+
+        // The network may legitimately run ahead of the last applied anchor.
+        let legal_round = start + round_ctx.conf().consensus.max_consensus_lag_rounds.get();
+        let point = signed_point(&peers[1].1, legal_round, &conf.conf);
+        filter.add_check_threshold(
+            Point::parse(point.serialized().to_vec())
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            None,
+            &store,
+            &schedule,
+            &downloader,
+            &head,
+            &round_ctx,
+            start,
+            &moderator,
+        );
+        assert!(filter.has_point(legal_round, &peers[1].0));
+        assert!(crate::moderator::take_stub_reports().is_empty());
+
+        // The local DAG has not advanced, but a block has confirmed the network head.
+        let point = signed_point(&peers[1].1, start, &conf.conf);
+        filter.add_check_threshold(
+            Point::parse(point.serialized().to_vec())
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            None,
+            &store,
+            &schedule,
+            &downloader,
+            &head,
+            &round_ctx,
+            start,
+            &moderator,
+        );
+        assert!(filter.has_point(start, &peers[1].0));
+        assert!(filter.by_round.get(&start).unwrap().by_author.capacity() <= 8);
+
+        let resumed_head = start
+            + round_ctx.conf().consensus.max_total_rounds()
+            + u32::from(NodeConfig::get().cache_future_broadcasts_rounds)
+            + 1_u32;
+        let point = signed_point(&peers[1].1, resumed_head, &conf.conf);
+        filter.add_check_threshold(
+            Point::parse(point.serialized().to_vec())
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            None,
+            &store,
+            &schedule,
+            &downloader,
+            &head,
+            &round_ctx,
+            resumed_head,
+            &moderator,
+        );
+        assert!(!filter.has_point(start, &peers[1].0));
+        assert!(filter.has_point(resumed_head, &peers[1].0));
+        assert_eq!(filter.by_round.len(), 1);
     }
 }

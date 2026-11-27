@@ -27,6 +27,19 @@ use crate::moderator::{
 };
 use crate::storage::MempoolDb;
 
+#[cfg(test)]
+thread_local! {
+    static STUB_REPORTS: std::cell::RefCell<Vec<(crate::moderator::EventTag, crate::moderator::journal::item::JournalAction)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_stub_reports() -> Vec<(
+    crate::moderator::EventTag,
+    crate::moderator::journal::item::JournalAction,
+)> {
+    STUB_REPORTS.with(|reports| std::mem::take(&mut *reports.borrow_mut()))
+}
+
 /// Must outlive [`crate::engine::lifecycle::EngineSession`] just like opened DB
 #[derive(Clone)]
 pub struct Moderator(Arc<dyn ModeratorTrait>);
@@ -201,7 +214,14 @@ impl ModeratorTrait for () {
         Shared::new(futures_util::future::ready(Ok(())).boxed())
     }
     fn set_peer_schedule(&self, _: &PeerSchedule) {}
-    fn report(&self, _: JournalEvent) {}
+    fn report(&self, event: JournalEvent) {
+        #[cfg(test)]
+        STUB_REPORTS.with(|reports| reports.borrow_mut().push((event.tag(), event.action())));
+        #[cfg(not(test))]
+        {
+            _ = event;
+        }
+    }
     fn apply_mempool_config(&self, _: &MempoolConfig) {}
     fn dump_bans(&self) -> Result<FastHashMap<PeerId, CurrentBan>> {
         Ok(FastHashMap::default())
