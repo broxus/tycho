@@ -865,6 +865,10 @@ fun processNewStakeImpl<T>(source: address, value: coins, body: slice): int {
     val maxFactor = body.loadUint(32);
     val adnlAddr = body.loadUint(256);
 
+    if (isSmallOrderEd25519Key(pubkey)) {
+        return STAKE_ERR_INVALID_SIGNATURE;
+    }
+
     var signature = body.loadRef().beginParse();
     if (signature.remainingBitsCount() != 512 || signature.remainingRefsCount() != 0) {
         // Invalid signature slice.
@@ -949,6 +953,25 @@ fun processNewStakeImpl<T>(source: address, value: coins, body: slice): int {
     data.save();
 
     return -1;
+}
+
+/// The 8 canonical torsion points and 6 alternate encodings accepted by the
+/// legacy Ed25519 verifier. A signature by any of these keys is forgeable.
+fun isSmallOrderEd25519Key(pubkey: int): bool {
+    return pubkey == 0x0100000000000000000000000000000000000000000000000000000000000000 ||
+        pubkey == 0xc7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a ||
+        pubkey == 0x0000000000000000000000000000000000000000000000000000000000000080 ||
+        pubkey == 0x26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05 ||
+        pubkey == 0xecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f ||
+        pubkey == 0x26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85 ||
+        pubkey == 0 ||
+        pubkey == 0xc7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa ||
+        pubkey == 0xedffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f ||
+        pubkey == 0xedffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff ||
+        pubkey == 0xeeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f ||
+        pubkey == 0xeeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff ||
+        pubkey == 0x0100000000000000000000000000000000000000000000000000000000000080 ||
+        pubkey == 0xecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff;
 }
 
 fun returnStake(addr: address, queryId: int, reason: int) {

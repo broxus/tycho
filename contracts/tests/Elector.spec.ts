@@ -22,6 +22,8 @@ import { TychoExecutor, cryptoWithSignatureId } from "@tychosdk/emulator";
 
 import {
   ELECTOR_OP_UPGRADE_CODE,
+  ELECTOR_OP_NEW_STAKE,
+  ANSWER_TAG_STAKE_REJECTED,
   ANSWER_TAG_CODE_ACCEPTED,
   Elector,
   ElectorData,
@@ -141,6 +143,33 @@ describe("Elector", () => {
     assert(frozen);
     expect(state.credits.get(bufferToBigInt(validators[0].address.hash)))
       .toBe(stakes[0] - frozen.stake);
+  });
+
+  it("rejects a forged stake signed by a small-order validator key", async () => {
+    const wallet = address(`-1:${"ab".repeat(32)}`);
+    blockchain.now = time(timings.electedFor - timings.electionsBeginBefore + 1);
+    const electionId = await startElection({ blockchain, elector });
+    const identity = Buffer.alloc(32);
+    identity[0] = 1;
+    const forgedSignature = Buffer.concat([identity, Buffer.alloc(32)]);
+    const body = beginCell()
+      .storeUint(ELECTOR_OP_NEW_STAKE, 32)
+      .storeUint(1, 64)
+      .storeBuffer(identity)
+      .storeUint(electionId, 32)
+      .storeUint(3 << 16, 32)
+      .storeBuffer(identity)
+      .storeRef(beginCell().storeBuffer(forgedSignature).endCell())
+      .endCell();
+    const tx = await elector.receiveMessage(simpleInternal({
+      src: wallet, dest: ELECTOR_ADDR, bounce: true,
+      value: toNano(10001), body,
+    }));
+    const response = tx.outMessages.get(0)?.body.beginParse();
+    assert(response);
+    expect(response.loadUint(32)).toBe(ANSWER_TAG_STAKE_REJECTED);
+    const state = await getters(blockchain, elector).getData();
+    expect(state?.currentElection?.participants.size).toBe(0);
   });
 
   it("should run full election cycle", async () => {
