@@ -1945,15 +1945,48 @@ async fn test_should_not_sync_without_applied_range_after_known_sync() {
 
 #[tokio::test]
 async fn test_queue_restore_on_sync() {
-    run_queue_restore_on_sync(false).await;
+    run_queue_restore_on_sync(false, false).await;
 }
 
 #[tokio::test]
 async fn test_queue_restore_requires_all_relevant_top_frontiers() {
-    run_queue_restore_on_sync(true).await;
+    run_queue_restore_on_sync(true, false).await;
 }
 
-async fn run_queue_restore_on_sync(omit_shard_master_frontier: bool) {
+#[tokio::test]
+async fn queue_restore_after_restart_with_gc_pruned_history() {
+    run_queue_restore_on_sync(true, true).await;
+}
+
+#[tokio::test]
+async fn queue_restore_tolerates_gc_pruned_predecessor_metadata() -> Result<()> {
+    let (mq_adapter, _tmp_dir) = create_test_queue_adapter::<EnqueuedMessage>().await?;
+    let state_adapter = Arc::new(TestStateNodeAdapter::default());
+    let blocks_cache = BlocksCache::new(&Default::default());
+    let shard = ShardIdent::new_full(0);
+    let old_block = BlockId {
+        shard,
+        seqno: 1,
+        ..Default::default()
+    };
+
+    let result = TestCollationManager::restore_queue(RestoreQueueContext {
+        blocks_cache: &blocks_cache,
+        state_node_adapter: state_adapter,
+        mq_adapter,
+        from_mc_block_seqno: 1,
+        min_processed_to_by_shards: BTreeMap::from([(shard, QueueKey::MIN)]),
+        before_tail_block_ids: BTreeMap::from([(shard, (None, vec![old_block]))]),
+        queue_diffs_applied_to_top_blocks: Default::default(),
+        slowdown_restore_queue_ms: None,
+    })
+    .await?;
+    assert!(result.last_mc_state.is_none());
+    assert!(result.applied_diffs_ids.is_empty());
+    Ok(())
+}
+
+async fn run_queue_restore_on_sync(omit_shard_master_frontier: bool, prune_early_blocks: bool) {
     try_init_test_tracing(tracing_subscriber::filter::LevelFilter::TRACE);
 
     //---------
@@ -2484,6 +2517,40 @@ async fn run_queue_restore_on_sync(omit_shard_master_frontier: bool) {
         .store_as_received(&mc_block_id_5, generated_block_info)
         .await;
 
+    if prune_early_blocks {
+        // Restart from the persisted queue at MC 2 after GC removes older blocks.
+        let old_shard_block_id = test_adapter.last_sc_blocks.get(&3).unwrap().id();
+        assert!(
+            test_adapter
+                .mq_adapter
+                .is_diff_exists(&old_shard_block_id.as_short_id())
+                .unwrap(),
+            "the pruned block's diff must be persisted"
+        );
+        *test_adapter.state_adapter.init_block_id.lock() =
+            Some(*test_adapter.last_mc_blocks.get(&2).unwrap().id());
+        test_adapter
+            .state_adapter
+            .storage
+            .get_mut(&shard)
+            .unwrap()
+            .retain(|seqno, _| *seqno > 3);
+        test_adapter
+            .state_adapter
+            .storage
+            .get_mut(&ShardIdent::MASTERCHAIN)
+            .unwrap()
+            .retain(|seqno, _| *seqno >= 2);
+        assert!(
+            test_adapter
+                .state_adapter
+                .get_ref_by_mc_seqno(test_adapter.last_sc_blocks.get(&3).unwrap().id())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     // restore queue in case of sync
     tracing::trace!("queue restore - case 02");
     let first_applied_mc_block_key = test_adapter
@@ -2535,6 +2602,13 @@ async fn run_queue_restore_on_sync(omit_shard_master_frontier: bool) {
     }
     let min_processed_to_by_shards =
         find_min_processed_to_by_shards(&all_shards_processed_to_by_partitions);
+    if prune_early_blocks {
+        assert_eq!(
+            min_processed_to_by_shards.get(&ShardIdent::MASTERCHAIN),
+            Some(&QueueKey::MIN),
+            "missing source contribution must produce the default frontier"
+        );
+    }
     tracing::trace!(
         "min_processed_to_by_shards: {:?}",
         min_processed_to_by_shards,
@@ -2543,6 +2617,13 @@ async fn run_queue_restore_on_sync(omit_shard_master_frontier: bool) {
         .blocks_cache
         .read_before_tail_ids_of_mc_block(&first_applied_mc_block_key)
         .unwrap();
+    if prune_early_blocks {
+        assert!(
+            before_tail_block_ids
+                .values()
+                .any(|(_, ids)| ids.iter().any(|id| { id.shard == shard && id.seqno == 3 }))
+        );
+    }
     tracing::trace!("before_tail_block_ids: {:?}", before_tail_block_ids);
     let queue_diffs_applied_to_mc_block_id = *test_adapter.last_mc_blocks.get(&2).unwrap().id();
     let queue_diffs_applied_to_top_blocks = TestCollationManager::get_top_blocks_seqno(
@@ -2563,11 +2644,23 @@ async fn run_queue_restore_on_sync(omit_shard_master_frontier: bool) {
         from_mc_block_seqno: first_applied_mc_block_key.seqno,
         min_processed_to_by_shards,
         before_tail_block_ids,
-        queue_diffs_applied_to_top_blocks: queue_diffs_applied_to_top_blocks.unwrap_or_default(),
+        queue_diffs_applied_to_top_blocks: if prune_early_blocks {
+            Default::default()
+        } else {
+            queue_diffs_applied_to_top_blocks.unwrap_or_default()
+        },
         slowdown_restore_queue_ms: None,
     })
     .await
     .unwrap();
+
+    if prune_early_blocks {
+        assert!(
+            queue_restore_res.last_mc_state.is_some(),
+            "restore cancelled after GC"
+        );
+        return;
+    }
 
     assert!(
         !queue_restore_res
@@ -4593,6 +4686,7 @@ struct TestStateNodeAdapter {
     >,
     mcstate_tracker: MinRefMcStateTracker,
     zerostate_id: ZerostateId,
+    init_block_id: Mutex<Option<BlockId>>,
 
     watch_last_mc_block_id: watch::Sender<Option<BlockId>>,
 }
@@ -4603,6 +4697,7 @@ impl Default for TestStateNodeAdapter {
             storage: Default::default(),
             mcstate_tracker: MinRefMcStateTracker::new(),
             zerostate_id: ZerostateId::default(),
+            init_block_id: Mutex::new(None),
             watch_last_mc_block_id: watch::channel(None).0,
         }
     }
@@ -4894,12 +4989,12 @@ impl StateNodeAdapter for TestStateNodeAdapter {
     }
 
     fn load_init_block_id(&self) -> Option<BlockId> {
-        Some(BlockId {
+        (*self.init_block_id.lock()).or(Some(BlockId {
             shard: ShardIdent::MASTERCHAIN,
             seqno: 0,
             root_hash: HashBytes::default(),
             file_hash: HashBytes::default(),
-        })
+        }))
     }
 
     async fn get_ref_by_mc_seqno(&self, block_id: &BlockId) -> Result<Option<BlockSeqno>> {
