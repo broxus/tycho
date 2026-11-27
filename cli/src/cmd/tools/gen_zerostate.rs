@@ -109,6 +109,8 @@ fn generate_zerostate(
     validate_config_candidate(final_config, None, now)
         .context("invalid zerostate configuration")?;
 
+    let capacity = check_elector_participant_capacity(&state, &final_config.params)?;
+
     let boc = CellBuilder::build_from(&state).context("failed to serialize zerostate")?;
 
     let root_hash = *boc.repr_hash();
@@ -120,9 +122,41 @@ fn generate_zerostate(
     let hashes = serde_json::json!({
         "root_hash": root_hash,
         "file_hash": file_hash,
+        "genesis_supply": capacity.genesis_supply.to_string(),
+        "min_stake": capacity.min_stake.to_string(),
+        "max_election_participants": capacity.max_participants,
     });
 
     print_json(hashes)
+}
+
+#[derive(Debug)]
+struct ElectionCapacity {
+    genesis_supply: u128,
+    min_stake: u128,
+    max_participants: u64,
+}
+
+fn check_elector_participant_capacity(
+    state: &ShardStateUnsplit,
+    params: &BlockchainConfigParams,
+) -> Result<ElectionCapacity> {
+    const MAX_MEASURED_PARTICIPANTS: u128 = 1095;
+    let genesis_supply = state.total_balance.tokens.into_inner();
+    let min_stake = params.get_validator_stake_params()?.min_stake.into_inner();
+    anyhow::ensure!(min_stake > 0, "min_stake must be positive");
+    let max_participants = genesis_supply / min_stake;
+    anyhow::ensure!(
+        max_participants <= MAX_MEASURED_PARTICIPANTS,
+        "genesis_supply={genesis_supply} / min_stake={min_stake} permits \
+         {max_participants} election participants, above the measured \
+         {MAX_MEASURED_PARTICIPANTS} participant envelope"
+    );
+    Ok(ElectionCapacity {
+        genesis_supply,
+        min_stake,
+        max_participants: max_participants as u64,
+    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1873,6 +1907,21 @@ mod tests {
             .to_string();
         assert!(error.contains("special_gas_limit=80000000"), "{error}");
         assert!(error.contains("at most "), "{error}");
+    }
+
+    #[test]
+    fn genesis_capacity_checks_supply_against_minimum_stake() -> Result<()> {
+        let params = make_default_params()?;
+        let min_stake = params.get_validator_stake_params()?.min_stake.into_inner();
+        let mut state = make_shard_state(-239, ShardIdent::MASTERCHAIN, 1);
+        state.total_balance = CurrencyCollection::new(min_stake * 1095);
+        let capacity = check_elector_participant_capacity(&state, &params)?;
+        assert_eq!(capacity.max_participants, 1095);
+        assert_eq!(capacity.genesis_supply, min_stake * 1095);
+        state.total_balance = CurrencyCollection::new(min_stake * 1096);
+        let error = check_elector_participant_capacity(&state, &params).unwrap_err();
+        assert!(error.to_string().contains("1096 election participants"), "{error:#}");
+        Ok(())
     }
 
     fn account_code_hash(account: Account) -> HashBytes {
