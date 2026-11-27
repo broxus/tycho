@@ -310,6 +310,28 @@ describe("Config", () => {
     expect((await getters(blockchain, config).getParams()).getRaw(0))
       .toEqualCell(original!);
   });
+
+  it("accepts a master action that preserves config parameter zero", async () => {
+    const original = (await getters(blockchain, config).getParams()).getRaw(0)!;
+    const signedBody = beginCell()
+      .storeUint(0x43665021, 32)
+      .storeUint(0, 32)
+      .storeUint(0xffffffff, 32)
+      .storeInt(0, 32)
+      .storeRef(original)
+      .endCell();
+    const body = beginCell()
+      .storeBuffer(sign(signedBody.hash(), masterKey.secretKey))
+      .storeSlice(signedBody.asSlice())
+      .endCell();
+    const tx = await config.receiveMessage({
+      info: { type: "external-in", dest: CONFIG_ADDR, importFee: 0n },
+      body,
+    });
+    assert(tx.description.type === "generic");
+    expect(tx.description.aborted).toBe(false);
+    expect((await getters(blockchain, config).getParams()).getRaw(0)).toEqualCell(original);
+  });
 });
 
 function getters(

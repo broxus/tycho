@@ -406,6 +406,50 @@ describe("Config P7 governance regression harness", () => {
     }
   });
 
+  it("restores a removed master key through a critical proposal", async () => {
+    const data = await getters().getData();
+    data.publicKey = 0n;
+    await replaceConfigData(data);
+
+    const newMasterKey = makeKeyPair(243);
+    const masterAction = (key: KeyPair, seqno: number) => {
+      const signed = beginCell()
+        .storeUint(0x43665021, 32)
+        .storeUint(seqno, 32)
+        .storeUint(0xffffffff, 32)
+        .storeInt(101, 32)
+        .storeRef(beginCell().storeUint(42, 32).endCell())
+        .endCell();
+      return beginCell()
+        .storeBuffer(sign(signed.hash(), key.secretKey))
+        .storeSlice(signed.asSlice())
+        .endCell();
+    };
+    const sendMaster = (body: Cell) => config.receiveMessage({
+      info: { type: "external-in" as const, dest: CONFIG_ADDR, importFee: 0n },
+      body,
+    });
+    await expect(sendMaster(masterAction(masterKey, 0))).rejects.toMatchObject({ exitCode: 34 });
+
+    const proposal = await createProposal({
+      paramIdx: PARAM_IDX_OWN_PUBKEY,
+      paramValue: beginCell().storeBuffer(newMasterKey.publicKey).endCell(),
+      isCritical: true,
+    });
+    expect(responseTag(proposal.tx)).toBe(ANSWER_TAG_PROPOSAL_CREATED);
+    const rounds = [initialRound, makeValidatorRound(20, 20, 10_020),
+      makeValidatorRound(40, 40, 10_040), makeValidatorRound(60, 60, 10_060)];
+    for (let i = 0; i < rounds.length; i++) {
+      if (i > 0) await activateValidatorRound(rounds[i]);
+      await castQuorum(rounds[i], proposal.hash);
+    }
+    expect((await getters().getData()).publicKey).toBe(bufferToBigInt(newMasterKey.publicKey));
+    const tx = await sendMaster(masterAction(newMasterKey, 0));
+    expectNotAborted(tx);
+    expect((await getters().getParams()).getRaw(101))
+      .toEqualCell(beginCell().storeUint(42, 32).endCell());
+  });
+
   function getters(): SandboxContract<Config> {
     return blockchain.openContract(Config.createFromAddress(config.address));
   }
