@@ -1374,7 +1374,7 @@ mod tests {
         let parsed_config = ParsedConfig::parse(config, now)?;
         let source = StdAddr::new(-1, HashBytes([0xaa; 32]));
         let raw = crate::util::config::ConfigContract::create_proposal_raw_content(
-            3,
+            40,
             Some(CellBuilder::build_from(43u32)?),
             None,
         );
@@ -1403,7 +1403,7 @@ mod tests {
         let updated = output.new_state.load_account()?.unwrap();
         let contract = crate::util::config::ConfigContract(&updated);
         let proposal = contract.get_proposal(&hash)?.expect("proposal not stored");
-        assert_eq!(proposal.param_idx, 3);
+        assert_eq!(proposal.param_idx, 40);
         assert_eq!(proposal.expire_at, now + 1_000_000);
         assert!(proposal.instance_id > 0);
         assert!(contract.get_proposals()?.contains_key(&hash));
@@ -1889,6 +1889,7 @@ mod tests {
         let input = temp.path().join("config.json");
         let output = temp.path().join("zerostate.boc");
         let mut config = ZerostateConfig::default();
+        config.global_id = -239;
         config.validators = (1..=3)
             .map(|n| ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([n; 32])))
             .collect();
@@ -1903,6 +1904,7 @@ mod tests {
         assert!(!output.exists());
 
         let mut valid = ZerostateConfig::default();
+        valid.global_id = -239;
         valid.validators = config.validators;
         valid.config_public_key = config.config_public_key;
         valid.params.set_raw(666, Cell::default())?;
