@@ -416,6 +416,11 @@ impl ZerostateConfig {
                                 if !lib.public {
                                     continue;
                                 }
+                                anyhow::ensure!(
+                                    hash == *lib.root.repr_hash(),
+                                    "public library key {hash} does not match its root hash {}",
+                                    lib.root.repr_hash()
+                                );
                                 let (prev_root, publishers) = libraries
                                     .entry(hash)
                                     .or_insert_with(|| (lib.root.clone(), Default::default()));
@@ -2109,6 +2114,26 @@ mod tests {
         let state = config.build_masterchain_state(D03_NOW).unwrap();
         let root = CellBuilder::build_from(&state).unwrap();
         BocRepr::decode::<ShardStateUnsplit, _>(Boc::encode(&root)).unwrap()
+    }
+
+    #[test]
+    fn zerostate_rejects_public_library_under_wrong_key() {
+        let root = CellBuilder::build_from(0x1234u32).unwrap();
+        let mut libraries = Dict::new();
+        libraries
+            .set(
+                HashBytes([0x99; 32]),
+                SimpleLib {
+                    public: true,
+                    root,
+                },
+            )
+            .unwrap();
+        let holder = HashBytes([0xab; 32]);
+        let error = d03_config(&[(holder, libraries)])
+            .build_masterchain_state(D03_NOW)
+            .unwrap_err();
+        assert!(error.to_string().contains("does not match its root hash"));
     }
 
     fn d03_load_account(state: &ShardStateUnsplit, address: &HashBytes) -> Account {
