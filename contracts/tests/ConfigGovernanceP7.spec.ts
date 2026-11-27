@@ -17,6 +17,7 @@ import { compile } from "@ton/blueprint";
 import { KeyPair, keyPairFromSeed, sign } from "@ton/crypto";
 import { TychoExecutor } from "@tychosdk/emulator";
 import assert from "assert";
+import { createHash } from "crypto";
 
 import {
   Config,
@@ -280,6 +281,44 @@ describe("Config P7 governance regression harness", () => {
       .storeSlice(signedMaster.asSlice()).endCell();
     expectNotAborted(await sendExternal(masterBody));
     expect((await getters().getData()).seqno).toBe(1);
+  });
+
+  it("rejects a forged internal vote from a zero-key validator", async () => {
+    const zeroKeyRound = makeValidatorRound(1, 1, 10_000);
+    zeroKeyRound.vset.validators.set(0, { pubkey: 0n, weight: 1n, adnlAddr: null });
+    zeroKeyRound.cell = beginCell().store(storeValidatorSet(zeroKeyRound.vset)).endCell();
+    await replaceCurrentRound(zeroKeyRound);
+
+    const r = Buffer.concat([Buffer.from([1]), Buffer.alloc(31)]);
+    const groupOrder = (1n << 252n) + 27742317777372353535851937790883648493n;
+    let forgedBody: Cell | undefined;
+    let proposalHash: Buffer | undefined;
+    for (let nonce = 0; nonce < 20; nonce++) {
+      const proposal = await createProposal({ paramIdx: 101,
+        paramValue: beginCell().storeUint(nonce, 8).endCell(), isCritical: false });
+      const signedData = Buffer.alloc(70);
+      signedData.writeUInt32BE(SIGNED_PROPOSAL_VOTE_TAG, 0);
+      signedData.writeUInt16BE(0, 4);
+      proposal.hash.copy(signedData, 6);
+      zeroKeyRound.cell.hash().copy(signedData, 38);
+      const challenge = createHash("sha512").update(r)
+        .update(Buffer.alloc(32)).update(signedData).digest();
+      const challengeInt = BigInt("0x" + Buffer.from(challenge).reverse().toString("hex"))
+        % groupOrder;
+      if (challengeInt % 4n === 0n) {
+        proposalHash = proposal.hash;
+        forgedBody = beginCell().storeUint(CONFIG_OP_VOTE_FOR_PROPOSAL, 32)
+          .storeUint(1, 64).storeBuffer(r).storeBuffer(Buffer.alloc(32))
+          .storeBuffer(signedData.subarray(0, 38)).endCell();
+        break;
+      }
+    }
+    expect(forgedBody).toBeDefined();
+    const tx = await sendVote(forgedBody!);
+    assert(tx.description.type === "generic");
+    assert(tx.description.computePhase.type === "vm");
+    expect(tx.description.computePhase.exitCode).toBe(34);
+    expect((await getStoredProposal(proposalHash!))!.voters.size).toBe(0);
   });
 
   it("creates a proposal to remove a non-mandatory config parameter", async () => {

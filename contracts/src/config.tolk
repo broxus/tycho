@@ -858,6 +858,7 @@ fun processVoteForProposal(sender: address, queryId: int, body: slice) {
     // Verify message signature.
     var validatorCs = CurrentVset.getValidatorDescription(signed.validatorIdx);
     val validator = ValidatorDescr.readFromSlice(mutate validatorCs!);
+    assert(validator.pubkey != 0, 34);
     assert(isSliceSignatureValid(signedCs, signature, validator.pubkey), 34);
 
     // Handle vote.
