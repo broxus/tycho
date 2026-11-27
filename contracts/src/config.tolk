@@ -739,6 +739,11 @@ fun registerVotingProposal(ttl: int, rawContent: cell, isCritical: bool, msgValu
         // Check value depth if it is present.
         errorCode = ANSWER_TAG_PROPOSAL_TOO_DEEP_VALUE;
     }
+    if (content.paramIdx == PARAM_IDX_VOTE_CONFIG
+        && content.paramValue != null
+        && !isValidVotingSetup(content.paramValue!)) {
+        errorCode = ANSWER_TAG_PROPOSAL_INVALID_VALUE;
+    }
 
     // Check that `prevParamValueHash` (if set) is correct at the time of proposal creation.
     if (content.prevParamValueHash != null) {

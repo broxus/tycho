@@ -396,7 +396,14 @@ describe("Config", () => {
         .storeUint(1, 32).storeUint(2, 32).storeUint(0, 32)
         .storeUint(0, 32).endCell())
       .storeRef(original.refs[1]).endCell();
-    for (const value of [malformed, impossible]) {
+    const shortStorage = beginCell().storeUint(0x91, 8)
+      .storeRef(beginCell().storeUint(0x36, 8).storeUint(2, 8)
+        .storeUint(3, 8).storeUint(2, 8).storeUint(2, 8)
+        .storeUint(1, 32)
+        .storeUint(2 * params.getVsetTimings().electedFor - 1, 32)
+        .storeUint(1, 32).storeUint(500, 32).endCell())
+      .storeRef(original.refs[1]).endCell();
+    for (const value of [malformed, impossible, shortStorage]) {
       const seqno = (await getters(blockchain, config).getData()).seqno;
       const signed = beginCell().storeUint(0x43665021, 32)
         .storeUint(seqno, 32).storeUint(0xffffffff, 32)

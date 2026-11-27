@@ -42,6 +42,7 @@ const SIGNED_PROPOSAL_VOTE_TAG = 0x566f7445;
 const ANSWER_TAG_VOTE_PROCESSED = 0xd6745240;
 const ANSWER_TAG_PROPOSAL_CREATED = 0xee565052;
 const ANSWER_TAG_PROPOSAL_EXPECTED_CRITICAL = 0xc3726954;
+const ANSWER_TAG_PROPOSAL_INVALID_VALUE = 0xc96e7656;
 const VOTE_ACCEPTED = 2;
 
 const PARAM_IDX_OWN_PUBKEY = -999;
@@ -376,6 +377,22 @@ describe("Config P7 governance regression harness", () => {
     expect(await getStoredProposal(proposal.hash)).toBeNull();
   });
 
+  it("rejects a voting setup that expires before its required rotations", async () => {
+    const electedFor = params.getVsetTimings().electedFor;
+    const shortNormal = makeProposalSetup({
+      minTotalRounds: 2, maxTotalRounds: 3, minWins: 2, maxLosses: 2,
+      minStoreSec: 1, maxStoreSec: 2 * electedFor - 1,
+      bitPrice: 1, cellPrice: 500,
+    });
+    const value = beginCell().storeUint(0x91, 8).storeRef(shortNormal)
+      .storeRef(makeCandidate010VotingSetup().refs[1]).endCell();
+    const proposal = await createProposal({
+      paramIdx: 11, paramValue: value, isCritical: true,
+    });
+    expect(responseTag(proposal.tx)).toBe(ANSWER_TAG_PROPOSAL_INVALID_VALUE);
+    expect(await getStoredProposal(proposal.hash)).toBeNull();
+  });
+
   it("cannot delete parameter 11 through an accepted proposal", async () => {
     const original = (await getters().getParams()).getRaw(11)!;
     const proposal = await createProposal({ paramIdx: 11, paramValue: null, isCritical: true });
@@ -395,7 +412,7 @@ describe("Config P7 governance regression harness", () => {
       .toBe(ANSWER_TAG_PROPOSAL_CREATED);
   });
 
-  it("cannot install unwinnable parameter 11 through an accepted proposal", async () => {
+  it("rejects an unwinnable parameter 11 proposal at creation", async () => {
     const original = (await getters().getParams()).getRaw(11)!;
     const badNormal = makeProposalSetup({
       minTotalRounds: 2, maxTotalRounds: 2, minWins: 3, maxLosses: 1,
@@ -406,16 +423,8 @@ describe("Config P7 governance regression harness", () => {
         minWins: 4, maxLosses: 2, minStoreSec: 5_000_000,
         maxStoreSec: 20_000_000, bitPrice: 2, cellPrice: 1000 })).endCell();
     const proposal = await createProposal({ paramIdx: 11, paramValue: invalid, isCritical: true });
-    const data = await getters().getData();
-    const key = bufferToBigInt(proposal.hash);
-    const stored = data.proposals.get(key)!;
-    stored.weightRemaining = 0n;
-    stored.wins = 3;
-    data.proposals.set(key, stored);
-    await replaceConfigData(data);
-    const tx = await sendVote(makeVoteBody(initialRound.keyPairs[0], 0,
-      proposal.hash, initialRound.cell.hash()));
-    expectNotAborted(tx);
+    expect(responseTag(proposal.tx)).toBe(ANSWER_TAG_PROPOSAL_INVALID_VALUE);
+    expect(await getStoredProposal(proposal.hash)).toBeNull();
     expect((await getters().getParams()).getRaw(11)).toEqualCell(original);
   });
 

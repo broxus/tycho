@@ -79,10 +79,12 @@ fun isValidVotingSetup(value: cell): bool {
     val normal = root.loadRef();
     val critical = root.loadRef();
     root.assertEnd();
-    return isValidProposalSetup(normal) && isValidProposalSetup(critical);
+    val electedFor = ValidatorSetTimingsConfig.load().electedFor;
+    return isValidProposalSetup(normal, electedFor)
+        && isValidProposalSetup(critical, electedFor);
 }
 
-fun isValidProposalSetup(value: cell): bool {
+fun isValidProposalSetup(value: cell, electedFor: int): bool {
     var cs = value.beginParse();
     val (bits, refs) = cs.remainingBitsAndRefsCount();
     if (bits != 168 || refs != 0 || cs.preloadUint(8) != 0x36) {
@@ -95,7 +97,8 @@ fun isValidProposalSetup(value: cell): bool {
         && setup.minWins <= setup.maxTotalRounds
         && setup.maxLosses < setup.maxTotalRounds
         && setup.minStoreSec > 0
-        && setup.minStoreSec <= setup.maxStoreSec;
+        && setup.minStoreSec <= setup.maxStoreSec
+        && setup.maxStoreSec >= setup.minWins * electedFor;
 }
 
 // === Validator set params ===
