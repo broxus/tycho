@@ -132,13 +132,25 @@ fun onBouncedMessage(in: InMessageBounced) {
 @method_id(1666)
 fun afterCodeUpgrade(source: address, _args: slice, queryId: int) {
     var oldData = contract.getData().beginParse().getFirstAny<Storage<()>>();
+    var oldState = contract.getData().beginParse();
+    oldState.loadAny<Storage<()>>();
+    var poaData = PoAData {
+        whitelist: null,
+        whitelistEnabled: false
+    };
+    // Preserve policy when a PoA elector is upgraded again with arguments.
+    if (oldState.remainingBitsCount() == 2) {
+        poaData = oldState.loadAny<PoAData>();
+    } else if (oldState.remainingBitsCount() == 1) {
+        // Legacy PoA data has a dictionary but no enabled bit. Fail closed
+        // when upgrading an empty list; the manager can populate it.
+        poaData.whitelist = oldState.loadDict();
+        poaData.whitelistEnabled = true;
+    }
 
     var newData = beginCell() //
         .storeSlice(oldData)
-        .storeAny(PoAData {
-        whitelist: null,
-        whitelistEnabled: false
-    })
+        .storeAny(poaData)
         .endCell();
     contract.setData(newData);
 

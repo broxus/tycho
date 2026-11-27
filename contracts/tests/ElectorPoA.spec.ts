@@ -314,6 +314,51 @@ describe("ElectorPoA", () => {
     expect(data.currentElection?.totalStake).toBe(toNano(10000));
   });
 
+  it("preserves a managed whitelist during PoA code upgrade with arguments", async () => {
+    const manager = address(`-1:${"b0".repeat(32)}`);
+    const validator = address(`-1:${"ab".repeat(32)}`);
+    const params = blockchain.config.asSlice().loadDictDirect(
+      Dictionary.Keys.Int(32), Dictionary.Values.Cell());
+    params.set(101, beginCell().storeBuffer(manager.hash).endCell());
+    blockchain.setConfig(beginCell().storeDictDirect(params).endCell());
+    const elector = await blockchain.getContract(ELECTOR_ADDR);
+    await elector.receiveMessage(simpleInternal({
+      src: manager, dest: ELECTOR_ADDR, value: toNano(1),
+      body: beginCell().storeUint(ELECTOR_POA_OP_ADD_ADDRESS, 32)
+        .storeUint(1, 64).storeBuffer(validator.hash).endCell(),
+    }));
+    const upgraded = await elector.receiveMessage(simpleInternal({
+      src: CONFIG_ADDR, dest: ELECTOR_ADDR, value: toNano(1),
+      body: beginCell().storeUint(ELECTOR_OP_UPGRADE_CODE, 32)
+        .storeUint(2, 64).storeUint(0, 32).storeRef(newCode).endCell(),
+    }));
+    expect(upgraded.description.type).toBe("generic");
+    assert(elector.accountState?.type === "active");
+    const data = loadElectorPoAData(elector.accountState.state.data!.asSlice());
+    expect(data.whitelistEnabled).toBe(true);
+    expect(data.whitelist.has(BigInt(`0x${validator.hash.toString("hex")}`))).toBe(true);
+  });
+
+  it("migrates legacy PoA data without an enabled bit to closed admission", async () => {
+    await blockchain.setShardAccount(ELECTOR_ADDR, createShardAccount({
+      address: ELECTOR_ADDR, balance: toNano(500), code: oldCode, workchain: -1,
+      data: beginCell().store(storeElectorData({
+        currentElection: null, credits: Dictionary.empty(),
+        pastElections: Dictionary.empty(), grams: 0n, activeId: 0, activeHash: 0n,
+      })).storeDict(Dictionary.empty()).endCell(),
+    }));
+    const elector = await blockchain.getContract(ELECTOR_ADDR);
+    await elector.receiveMessage(simpleInternal({
+      src: CONFIG_ADDR, dest: ELECTOR_ADDR, value: toNano(1),
+      body: beginCell().storeUint(ELECTOR_OP_UPGRADE_CODE, 32)
+        .storeUint(3, 64).storeUint(0, 32).storeRef(newCode).endCell(),
+    }));
+    assert(elector.accountState?.type === "active");
+    const data = loadElectorPoAData(elector.accountState.state.data!.asSlice());
+    expect(data.whitelist.size).toBe(0);
+    expect(data.whitelistEnabled).toBe(true);
+  });
+
   it("should migrate data on code update", async () => {
     // Reset elector state with an old contract
     await blockchain.setShardAccount(
