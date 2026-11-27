@@ -437,7 +437,9 @@ async fn masterchain_external_shared_libraries_are_skipped() -> anyhow::Result<(
     use tycho_types::num::Tokens;
     use tycho_types::prelude::Store;
 
+    use crate::collator::do_collate::work_units::ExecuteWu;
     use crate::collator::execution_manager::{MessagesExecutor, TransactionResult};
+    use crate::collator::messages_buffer::{IncludeAllMessages, MessageGroup, MessagesBuffer};
     use crate::collator::types::{ParsedMessage, PrevData, ShardAccountStuff};
     use crate::test_utils::prepare_test_storage;
     use crate::types::McData;
@@ -486,6 +488,11 @@ async fn masterchain_external_shared_libraries_are_skipped() -> anyhow::Result<(
         strict_extra_currency: true,
         ..Default::default()
     });
+    let wu_params = mc_data
+        .config
+        .get_collation_config()?
+        .work_units_params
+        .execute;
 
     let mut all_skipped = true;
     for depth in [16, 20] {
@@ -508,6 +515,31 @@ async fn masterchain_external_shared_libraries_are_skipped() -> anyhow::Result<(
         let admitted = ExtMsgRepr::validate(Boc::encode(&cell))?;
         assert_eq!(admitted.repr_hash(), cell.repr_hash());
         let parsed = ParsedMessage::from_ext(info, admitted, true, mc_data.gen_chain_time);
+        if depth == 16 {
+            let mut buffer = MessagesBuffer::default();
+            buffer.add_message(parsed.clone());
+            let mut group = MessageGroup::default();
+            buffer.fill_message_group(
+                &mut group,
+                1,
+                1,
+                &mut Default::default(),
+                |_| (false, 0),
+                IncludeAllMessages,
+            );
+            let mut empty_executor = MessagesExecutor::new(
+                ShardIdent::MASTERCHAIN,
+                mc_data.gen_lt + 1,
+                config.clone(),
+                params.clone(),
+                prev.observable_accounts().clone(),
+                wu_params.clone(),
+            );
+            let empty_result = empty_executor.execute_group(group, &mut ExecuteWu::default())?;
+            eprintln!("absent account: skipped={}", empty_result.ext_msgs_skipped);
+            assert_eq!(empty_result.ext_msgs_skipped, 1);
+            assert!(empty_result.items.is_empty());
+        }
         let account = ShardAccount {
             account: Lazy::new(&OptionalAccount(Some(Account {
                 address: address.clone().into(),
@@ -526,7 +558,7 @@ async fn masterchain_external_shared_libraries_are_skipped() -> anyhow::Result<(
             config.clone(),
             params.clone(),
             prev.observable_accounts().clone(),
-            Default::default(),
+            wu_params.clone(),
         );
         let started = std::time::Instant::now();
         let result = executor.execute_ordinary_transaction(account, parsed)?;
@@ -535,10 +567,276 @@ async fn masterchain_external_shared_libraries_are_skipped() -> anyhow::Result<(
             started.elapsed()
         );
         all_skipped &= matches!(result.result, TransactionResult::Skipped(_));
+        if depth == 16 {
+            let zero_account = ShardAccount {
+                account: Lazy::new(&OptionalAccount(Some(Account {
+                    address: address.clone().into(),
+                    storage_stat: StorageInfo::default(),
+                    last_trans_lt: 1001,
+                    balance: Tokens::ZERO.into(),
+                    state: AccountState::Uninit,
+                })))?,
+                last_trans_hash: HashBytes([0x11; 32]),
+                last_trans_lt: 1000,
+            };
+            let mut zero_executor = MessagesExecutor::new(
+                ShardIdent::MASTERCHAIN,
+                mc_data.gen_lt + 1,
+                config.clone(),
+                params.clone(),
+                prev.observable_accounts().clone(),
+                wu_params.clone(),
+            );
+            let zero_result = zero_executor.execute_ordinary_transaction(
+                Box::new(ShardAccountStuff::new(-1, &address.address, zero_account)?),
+                result.in_message,
+            )?;
+            let zero_skipped = matches!(zero_result.result, TransactionResult::Skipped(_));
+            eprintln!("zero-balance uninit: skipped={zero_skipped}");
+            assert!(zero_skipped);
+        }
     }
     assert!(
         all_skipped,
         "shared-library deployments must be skipped before VM execution"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn masterchain_variable_outputs_do_not_enter_collation() -> anyhow::Result<()> {
+    use std::collections::BTreeMap;
+    use std::str::FromStr;
+    use std::sync::Arc;
+
+    use tycho_asm_macros::tvmasm;
+    use tycho_block_util::queue::QueueKey;
+    use tycho_executor::{ExecutorParams, ParsedConfig};
+    use tycho_storage::StorageContext;
+    use tycho_types::boc::Boc;
+    use tycho_types::cell::{Cell, CellBuilder, CellFamily, CellSlice, HashBytes, Lazy};
+    use tycho_types::num::{Tokens, Uint9};
+
+    use crate::collator::do_collate::execution_wrapper::ExecutorWrapper;
+    use crate::collator::execution_manager::{MessagesExecutor, TransactionResult};
+    use crate::collator::types::{
+        BlockCollationDataBuilder, ParsedMessage, PrevData, ShardAccountStuff,
+    };
+    use crate::internal_queue::state::storage::{
+        QueueState, QueueStateFactory, QueueStateImplFactory, QueueStateStdImpl,
+    };
+    use crate::internal_queue::types::diff::QueueDiffWithMessages;
+    use crate::internal_queue::types::message::EnqueuedMessage;
+    use crate::internal_queue::types::stats::DiffStatistics;
+    use crate::test_utils::prepare_test_storage;
+    use crate::types::McData;
+
+    let (storage, _temp_dir) = prepare_test_storage().await?;
+    let block_id =
+        BlockId::from_str(include_str!("../../../../test/data/first_block_id.txt").trim())?;
+    let state = storage
+        .shard_state_storage()
+        .load_state(block_id.seqno, &block_id)
+        .await?;
+    let mc_data = McData::load_from_state(&state, None, Default::default())?;
+    let (prev, _) = PrevData::build(vec![state], vec![HashBytes::ZERO])?;
+    let config = Arc::new(ParsedConfig::parse(
+        mc_data.config.clone(),
+        mc_data.gen_chain_time as u32,
+    )?);
+    let params = Arc::new(ExecutorParams {
+        libraries: mc_data.libraries.clone(),
+        block_unixtime: mc_data.gen_chain_time as u32,
+        block_lt: mc_data.gen_lt,
+        strict_extra_currency: true,
+        ..Default::default()
+    });
+
+    let mut all_rejected = true;
+    for source_shard in [ShardIdent::BASECHAIN, ShardIdent::MASTERCHAIN] {
+        for address_len in [8, 264] {
+            let dst = VarAddr {
+                anycast: None,
+                address_len: Uint9::new(address_len),
+                workchain: -1,
+                address: vec![0x42; (address_len as usize).div_ceil(8)],
+            };
+            let out_msg = Lazy::new(&OwnedRelaxedMessage {
+                info: RelaxedIntMsgInfo {
+                    dst: dst.clone().into(),
+                    value: Tokens::new(100_000_000).into(),
+                    ..Default::default()
+                }
+                .into(),
+                init: None,
+                body: Cell::empty_cell().into(),
+                layout: None,
+            })?;
+            let actions = CellBuilder::build_from((
+                Cell::default(),
+                OutAction::SendMsg {
+                    mode: SendMsgFlags::PAY_FEE_SEPARATELY,
+                    out_msg,
+                },
+            ))?;
+            let template = Boc::decode(tvmasm!("ACCEPT PUSHREF x{} POP c5"))?;
+            let mut builder = CellBuilder::from_raw_data(template.data(), template.bit_len())?;
+            builder.store_reference(actions)?;
+            let code = builder.build()?;
+            let source = StdAddr::new(source_shard.workchain() as i8, HashBytes([0x37; 32]));
+            let account = ShardAccount {
+                account: Lazy::new(&OptionalAccount(Some(Account {
+                    address: source.clone().into(),
+                    storage_stat: StorageInfo::default(),
+                    last_trans_lt: 1001,
+                    balance: Tokens::new(10_000_000_000).into(),
+                    state: AccountState::Active(StateInit {
+                        code: Some(code),
+                        ..Default::default()
+                    }),
+                })))?,
+                last_trans_hash: HashBytes([0x11; 32]),
+                last_trans_lt: 1000,
+            };
+            let info = IntMsgInfo {
+                ihr_disabled: true,
+                src: source.clone().into(),
+                dst: source.clone().into(),
+                value: Tokens::new(1_000_000_000).into(),
+                created_lt: mc_data.gen_lt,
+                created_at: mc_data.gen_chain_time as u32,
+                ..Default::default()
+            };
+            let cell = CellBuilder::build_from(BaseMessage {
+                info: MsgInfo::Int(info.clone()),
+                init: None,
+                body: CellSlice::default(),
+                layout: None,
+            })?;
+            let parsed =
+                ParsedMessage::from_int(info, cell, true, Some(block_id.seqno), Some(true));
+            let account = Box::new(ShardAccountStuff::new(
+                source.workchain,
+                &source.address,
+                account,
+            )?);
+            let executor = MessagesExecutor::new(
+                source_shard,
+                mc_data.gen_lt + 1,
+                config.clone(),
+                params.clone(),
+                prev.observable_accounts().clone(),
+                Default::default(),
+            );
+            let mut wrapper = ExecutorWrapper::new(executor, source_shard);
+            let executed = wrapper
+                .executor
+                .execute_ordinary_transaction(account, parsed)?;
+            let TransactionResult::Executed(transaction) = executed.result else {
+                anyhow::bail!("internal send transaction was skipped");
+            };
+            let out_count = transaction.out_msgs.len();
+            let next_block = BlockIdShort {
+                shard: source_shard,
+                seqno: block_id.seqno + 1,
+            };
+            let mut collation_data = BlockCollationDataBuilder::new(
+                next_block,
+                HashBytes([0x42; 32]),
+                block_id.seqno,
+                mc_data.gen_chain_time + 1000,
+                HashBytes([0x24; 32]),
+                None,
+            )
+            .build(
+                mc_data.gen_lt + 1,
+                mc_data
+                    .config
+                    .get_block_limits(source_shard.is_masterchain())?,
+            );
+            let new_messages = wrapper.process_transaction(
+                transaction,
+                Some(executed.in_message),
+                &mut collation_data,
+            )?;
+            eprintln!(
+                "source={} bits={address_len} emitted={out_count} enqueued={}",
+                source_shard.workchain(),
+                new_messages.len()
+            );
+            for message in &new_messages {
+                let incoming = ParsedMessage::from_int(
+                    message.info.clone(),
+                    message.cell.clone(),
+                    true,
+                    Some(next_block.seqno),
+                    Some(source_shard.is_masterchain()),
+                );
+                let mut receiver = MessagesExecutor::new(
+                    ShardIdent::MASTERCHAIN,
+                    mc_data.gen_lt + 100,
+                    config.clone(),
+                    params.clone(),
+                    prev.observable_accounts().clone(),
+                    Default::default(),
+                );
+                let recipient = Box::new(ShardAccountStuff::new_empty(-1, &HashBytes::ZERO));
+                let receive_error = match receiver.execute_ordinary_transaction(recipient, incoming)
+                {
+                    Ok(_) => anyhow::bail!("unfixed variable destination reached a recipient"),
+                    Err(err) => err,
+                };
+                eprintln!(
+                    "source={} bits={address_len} receive error={receive_error:#}",
+                    source_shard.workchain()
+                );
+                assert!(format!("{receive_error:#}").contains("addr_var"));
+
+                if !source_shard.is_masterchain() {
+                    let (ctx, _temp_dir) = StorageContext::new_temp().await?;
+                    let factory = QueueStateImplFactory::new(ctx)?;
+                    let queue: QueueStateStdImpl = <QueueStateImplFactory as QueueStateFactory<
+                        EnqueuedMessage,
+                    >>::create(&factory)?;
+                    let diff = QueueDiffWithMessages {
+                        messages: BTreeMap::from([(message.key(), message.clone())]),
+                        processed_to: Default::default(),
+                        partition_router: Default::default(),
+                    };
+                    let key = QueueKey {
+                        lt: message.info.created_lt,
+                        hash: *message.hash(),
+                    };
+                    let stats = DiffStatistics::from_diff(&diff, source_shard, key, key);
+                    let queue_error =
+                        match <QueueStateStdImpl as QueueState<EnqueuedMessage>>::prepare_diff(
+                            &queue,
+                            &next_block,
+                            &stats,
+                            HashBytes::ZERO,
+                            diff,
+                        ) {
+                            Ok(_) => anyhow::bail!(
+                                "unfixed variable destination entered queue statistics"
+                            ),
+                            Err(err) => err,
+                        };
+                    eprintln!(
+                        "source={} bits={address_len} queue error={queue_error:#}",
+                        source_shard.workchain()
+                    );
+                    assert_eq!(
+                        queue_error.to_string(),
+                        "cannot add VarAddr to router statistics"
+                    );
+                }
+            }
+            all_rejected &= out_count == 0 && new_messages.is_empty();
+        }
+    }
+    assert!(
+        all_rejected,
+        "masterchain variable destinations must not enter the new-message queue"
     );
     Ok(())
 }
