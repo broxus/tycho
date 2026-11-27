@@ -350,3 +350,365 @@ fn test_unified_min_processed_to_calculation_shard() {
     // For shard blocks, minimum should be from updated shard partitions (7)
     assert_eq!(unified_result, Some(QueueKey::max_for_lt(7)));
 }
+
+async fn verify_external_block_ratio(message_count: usize) -> anyhow::Result<()> {
+    use std::str::FromStr;
+    use std::sync::Arc;
+
+    use tycho_block_util::block::ValidatorSubsetInfo;
+    use tycho_block_util::message::ExtMsgRepr;
+    use tycho_block_util::queue::QueueDiffStuff;
+    use tycho_block_util::state::{MinRefMcStateTracker, ShardStateStuff};
+    use tycho_core::global_config::ZerostateId;
+    use tycho_executor::{ExecutorParams, ParsedConfig};
+    use tycho_types::boc::Boc;
+    use tycho_types::cell::{CellBuilder, HashBytes, Lazy};
+    use tycho_types::num::Tokens;
+    use tycho_util::compression::zstd_compress;
+    use tycho_util::sync::CancellationFlag;
+
+    use crate::collator::CollatorStdImpl;
+    use crate::collator::do_collate::execution_wrapper::ExecutorWrapper;
+    use crate::collator::do_collate::finalize::{FinalizeBlockContext, FinalizeState};
+    use crate::collator::do_collate::phase::{ActualState, Phase};
+    use crate::collator::do_collate::work_units::{
+        DoCollateWu, ExecuteWu, FinalizeWu, PrepareMsgGroupsWu,
+    };
+    use crate::collator::execution_manager::{MessagesExecutor, TransactionResult};
+    use crate::collator::messages_reader::MessagesReaderMetrics;
+    use crate::collator::types::{
+        BlockCollationDataBuilder, BlockSerializerCache, ExecuteMetrics, ExecuteResult,
+        FinalizeMetrics, ParsedMessage, PrevData, ShardAccountStuff,
+    };
+    use crate::test_utils::prepare_test_storage;
+    use crate::types::{CollationSessionInfo, CollatorConfig, McData};
+
+    let (storage, _temp_dir) = prepare_test_storage().await?;
+    let original_block_id =
+        BlockId::from_str(include_str!("../../../../test/data/first_block_id.txt").trim())?;
+    let original_state = storage
+        .shard_state_storage()
+        .load_state(original_block_id.seqno, &original_block_id)
+        .await?;
+
+    // Seed funded ACCEPT accounts into the prior state, then recompute its block id.
+    let mut previous_state = Box::new(original_state.state().clone());
+    let mut previous_extra = previous_state.load_custom()?.unwrap();
+    previous_extra.config.remove(7)?;
+    previous_extra.config.remove(50)?;
+    previous_extra
+        .config
+        .set_block_creation_rewards(&BlockCreationRewards {
+            masterchain_block_fee: Tokens::ZERO,
+            basechain_block_fee: Tokens::ZERO,
+        })?;
+    previous_state.total_validator_fees = CurrencyCollection::ZERO;
+    previous_state.custom = Some(Lazy::new(&previous_extra)?);
+
+    let mut accounts = previous_state.load_accounts()?;
+    for msg_index in 0..message_count {
+        let mut address_bytes = [0xb7; 32];
+        address_bytes[31] = msg_index as u8;
+        let address = StdAddr::new(-1, HashBytes(address_bytes));
+        let shard_account = ShardAccount {
+            account: Lazy::new(&OptionalAccount(Some(Account {
+                address: address.clone().into(),
+                storage_stat: StorageInfo::default(),
+                last_trans_lt: 1001,
+                balance: Tokens::new(10_000_000_000).into(),
+                state: AccountState::Active(StateInit {
+                    code: Some(CellBuilder::from_raw_data(&[0xf8, 0x00], 16)?.build()?),
+                    ..Default::default()
+                }),
+            })))?,
+            last_trans_hash: HashBytes([0x11; 32]),
+            last_trans_lt: 1000,
+        };
+        accounts.set(
+            address.address,
+            DepthBalanceInfo {
+                split_depth: 0,
+                balance: Tokens::new(10_000_000_000).into(),
+            },
+            shard_account,
+        )?;
+        previous_state.total_balance = previous_state
+            .total_balance
+            .checked_add(&Tokens::new(10_000_000_000).into())?;
+    }
+    previous_state.accounts = Lazy::new(&accounts)?;
+
+    let previous_root = CellBuilder::build_from(previous_state.as_ref())?;
+    let previous_data = Boc::encode(&previous_root);
+    let previous_block_id = BlockId {
+        shard: previous_state.shard_ident,
+        seqno: previous_state.seqno,
+        root_hash: *previous_root.repr_hash(),
+        file_hash: Boc::file_hash_blake(&previous_data),
+    };
+    let previous_state = ShardStateStuff::from_state_and_root(
+        &previous_block_id,
+        previous_state,
+        previous_root,
+        MinRefMcStateTracker::new().insert_untracked(),
+    )?;
+
+    let mc_data = McData::load_from_state(&previous_state, None, Default::default())?;
+    let (prev_shard_data, usage_tree) =
+        PrevData::build(vec![previous_state.clone()], vec![HashBytes::ZERO])?;
+    let processed_upto = prev_shard_data.processed_upto().clone();
+    let wu_used_from_last_anchor = prev_shard_data.wu_used_from_last_anchor();
+
+    let next_block_id_short = BlockIdShort {
+        shard: ShardIdent::MASTERCHAIN,
+        seqno: previous_block_id.seqno + 1,
+    };
+    let next_chain_time = mc_data.gen_chain_time + 1_000;
+    let mut collation_data_builder = BlockCollationDataBuilder::new(
+        next_block_id_short,
+        HashBytes([0x42; 32]),
+        mc_data.block_id.seqno,
+        next_chain_time,
+        HashBytes([0x24; 32]),
+        None,
+    );
+    let shards = previous_state
+        .shards()?
+        .iter()
+        .map(|entry| entry.map(|(shard, descr)| (shard, Box::new(descr))))
+        .collect::<Result<FastHashMap<_, _>, _>>()?;
+    collation_data_builder.set_shards(shards);
+
+    let start_lt = CollatorStdImpl::calc_start_lt(
+        mc_data.gen_lt,
+        mc_data.lt_align(),
+        prev_shard_data.gen_lt(),
+        true,
+        collation_data_builder.shards_max_end_lt,
+    )?;
+    let mut collation_data =
+        Box::new(collation_data_builder.build(start_lt, mc_data.config.get_block_limits(true)?));
+    CollatorStdImpl::init_value_flow(
+        &mc_data.config,
+        &mc_data.global_balance,
+        &prev_shard_data.observable_accounts().root_extra().balance,
+        &mc_data.total_validator_fees,
+        &mut collation_data,
+    )?;
+    assert!(collation_data.value_flow.minted.is_zero());
+    assert!(collation_data.value_flow.recovered.is_zero());
+    assert!(collation_data.value_flow.created.is_zero());
+
+    let collation_config = Arc::new(mc_data.config.get_collation_config()?);
+    let parsed_config = Arc::new(ParsedConfig::parse(
+        mc_data.config.clone(),
+        collation_data.gen_utime,
+    )?);
+    let capabilities = parsed_config.global.capabilities;
+    let executor = MessagesExecutor::new(
+        ShardIdent::MASTERCHAIN,
+        collation_data.next_lt,
+        parsed_config,
+        Arc::new(ExecutorParams {
+            libraries: mc_data.libraries.clone(),
+            block_unixtime: collation_data.gen_utime,
+            block_lt: collation_data.start_lt,
+            prev_mc_block_id: Some(mc_data.block_id),
+            rand_seed: collation_data.rand_seed,
+            disable_delete_frozen_accounts: true,
+            full_body_in_bounced: capabilities.contains(GlobalCapability::CapFullBodyInBounced),
+            charge_action_fees_on_fail: true,
+            strict_extra_currency: true,
+            authority_marks_enabled: capabilities.contains(GlobalCapability::CapSuspendByMarks),
+            vm_modifiers: tycho_vm::BehaviourModifiers {
+                signature_with_id: capabilities
+                    .contains(GlobalCapability::CapSignatureWithId)
+                    .then_some(mc_data.global_id),
+                enable_signature_domains: capabilities
+                    .contains(GlobalCapability::CapSignatureDomain),
+                ..Default::default()
+            },
+        }),
+        prev_shard_data.observable_accounts().clone(),
+        collation_config.work_units_params.execute.clone(),
+    );
+    let mut executor = ExecutorWrapper::new(executor, ShardIdent::MASTERCHAIN);
+
+    for msg_index in 0..message_count {
+        let mut leaves = Vec::new();
+        // Each cell remains distinct in the BOC while most of its bits are zero.
+        for leaf_index in 0..450u32 {
+            let mut builder = CellBuilder::new();
+            builder.store_u32(msg_index as u32 * 450 + leaf_index)?;
+            builder.store_zeros(116 * 8)?;
+            leaves.push(builder.build()?);
+        }
+        while leaves.len() > 1 {
+            let mut parents = Vec::new();
+            for children in leaves.chunks(4) {
+                let mut builder = CellBuilder::new();
+                for child in children {
+                    builder.store_reference(child.clone())?;
+                }
+                parents.push(builder.build()?);
+            }
+            leaves = parents;
+        }
+        let body = leaves.pop().unwrap();
+        let mut address_bytes = [0xb7; 32];
+        address_bytes[31] = msg_index as u8;
+        let address = StdAddr::new(-1, HashBytes(address_bytes));
+        let account = ShardAccount {
+            account: Lazy::new(&OptionalAccount(Some(Account {
+                address: address.clone().into(),
+                storage_stat: StorageInfo::default(),
+                last_trans_lt: 1001,
+                balance: Tokens::new(10_000_000_000).into(),
+                state: AccountState::Active(StateInit {
+                    code: Some(CellBuilder::from_raw_data(&[0xf8, 0x00], 16)?.build()?),
+                    ..Default::default()
+                }),
+            })))?,
+            last_trans_hash: HashBytes([0x11; 32]),
+            last_trans_lt: 1000,
+        };
+        let info = ExtInMsgInfo {
+            dst: address.clone().into(),
+            ..Default::default()
+        };
+        let cell = CellBuilder::build_from(OwnedMessage {
+            info: MsgInfo::ExtIn(info.clone()),
+            init: None,
+            body: body.into(),
+            layout: None,
+        })?;
+        let admitted = ExtMsgRepr::validate(Boc::encode(&cell))?;
+        let parsed = ParsedMessage::from_ext(info, admitted, true, mc_data.gen_chain_time);
+        let executed = executor.executor.execute_ordinary_transaction(
+            Box::new(ShardAccountStuff::new(-1, &address.address, account)?),
+            parsed,
+        )?;
+        let TransactionResult::Executed(transaction) = executed.result else {
+            anyhow::bail!("external transaction was skipped");
+        };
+        let raw_tx = Boc::encode(transaction.transaction.as_ref());
+        let mut compressed_tx = Vec::new();
+        zstd_compress(&raw_tx, &mut compressed_tx, 3);
+        assert!(raw_tx.len() > compressed_tx.len() * 10);
+        eprintln!(
+            "trigger transaction count={} index={} raw={} compressed={} ratio={:.3}",
+            message_count,
+            msg_index,
+            raw_tx.len(),
+            compressed_tx.len(),
+            raw_tx.len() as f64 / compressed_tx.len() as f64
+        );
+        let new_messages = executor.process_transaction(
+            transaction,
+            Some(executed.in_message),
+            &mut collation_data,
+        )?;
+        assert!(new_messages.is_empty());
+    }
+
+    let phase = Phase::<FinalizeState> {
+        state: Box::new(ActualState {
+            collation_config: collation_config.clone(),
+            collation_data,
+            mc_data: mc_data.clone(),
+            prev_shard_data,
+            shard_id: ShardIdent::MASTERCHAIN,
+            collation_is_cancelled: CancellationFlag::new(),
+            is_first_block_after_prev_master: true,
+            part_stat_ranges: None,
+            do_collate_wu: DoCollateWu::default(),
+        }),
+        extra: FinalizeState {
+            executor: executor.executor,
+            execute_result: ExecuteResult {
+                prepare_msg_groups_wu: PrepareMsgGroupsWu::default(),
+                msgs_reader_metrics: MessagesReaderMetrics::default(),
+                execute_wu: ExecuteWu::default(),
+                execute_metrics: ExecuteMetrics::default(),
+            },
+            finalize_wu: FinalizeWu::default(),
+            finalize_metrics: FinalizeMetrics::default(),
+        },
+    };
+    let collator_config = Arc::new(CollatorConfig {
+        check_value_flow: true,
+        fast_sync: false,
+        ..Default::default()
+    });
+    let serialized_diff = QueueDiffStuff::builder(
+        ShardIdent::MASTERCHAIN,
+        next_block_id_short.seqno,
+        &HashBytes::ZERO,
+    )
+    .serialize();
+    let session = Arc::new(CollationSessionInfo::new(
+        ShardIdent::MASTERCHAIN,
+        0,
+        0,
+        ValidatorSubsetInfo {
+            validators: Vec::new(),
+            short_hash: 0,
+        },
+        None,
+    ));
+    let (finalized, _) = phase.finalize_block(FinalizeBlockContext {
+        collation_session: session,
+        wu_used_from_last_anchor,
+        usage_tree,
+        serialized_diff,
+        collator_config,
+        processed_upto,
+        diff_tail_len: 0,
+        block_serializer_cache: BlockSerializerCache::with_capacity(0),
+        zerostate_id: ZerostateId::default(),
+    })?;
+
+    // This is the exact BOC that the block candidate hands to storage.
+    let raw_block = finalized.block_candidate.block.as_new_archive_data()?;
+    let mut compressed_block = Vec::new();
+    zstd_compress(&raw_block, &mut compressed_block, 3);
+    assert!(raw_block.len() > compressed_block.len() * 10);
+    eprintln!(
+        "trigger block count={} raw={} compressed={} ratio={:.3}",
+        message_count,
+        raw_block.len(),
+        compressed_block.len(),
+        raw_block.len() as f64 / compressed_block.len() as f64
+    );
+    let stored_block = Boc::decode(&raw_block)?.parse::<Block>()?;
+    let raw_update = Boc::encode(CellBuilder::build_from(stored_block.load_state_update()?)?);
+    let mut compressed_update = Vec::new();
+    zstd_compress(&raw_update, &mut compressed_update, 3);
+    eprintln!(
+        "trigger state update count={} raw={} compressed={} ratio={:.3}",
+        message_count,
+        raw_update.len(),
+        compressed_update.len(),
+        raw_update.len() as f64 / compressed_update.len() as f64
+    );
+    let raw_diff = finalized
+        .block_candidate
+        .queue_diff_aug
+        .as_new_archive_data()?;
+    let mut compressed_diff = Vec::new();
+    zstd_compress(&raw_diff, &mut compressed_diff, 3);
+    eprintln!(
+        "trigger queue diff count={} raw={} compressed={} ratio={:.3}",
+        message_count,
+        raw_diff.len(),
+        compressed_diff.len(),
+        raw_diff.len() as f64 / compressed_diff.len() as f64
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn finalized_block_exceeds_tenfold_ratio_from_external_messages() -> anyhow::Result<()> {
+    verify_external_block_ratio(1).await?;
+    verify_external_block_ratio(4).await
+}

@@ -23,6 +23,7 @@ use tycho_util::futures::JoinTask;
 use tycho_util::sync::rayon_run;
 use tycho_util::time::now_sec;
 
+use super::starter_client::PersistentStateDownloadBudget;
 use super::{ColdBootType, StarterInner, ZerostateProvider};
 use crate::block_strider::{CheckProof, ProofChecker};
 use crate::blockchain_rpc::BlockchainRpcClient;
@@ -920,7 +921,15 @@ impl StarterInner {
                         block_id.shard,
                         meta.split_depth,
                         meta.parts.iter().copied(),
-                    ) {
+                    )
+                    .and_then(|_| {
+                        downloaded_persistent_state_bundle_size(
+                            &state_file,
+                            meta,
+                            self.blockchain_rpc_client.persistent_state_size_limit(),
+                        )
+                        .map(|_| ())
+                    }) {
                         Ok(()) => StoreZeroStateFrom::File(downloaded_persistent_state_bundle(
                             &state_file,
                             meta,
@@ -1232,6 +1241,7 @@ impl StarterInner {
         kind: PersistentStateKind,
         state_file: &FileBuilder,
     ) -> Result<DownloadedPersistentStateBundle> {
+        let bundle_limit = self.blockchain_rpc_client.persistent_state_size_limit();
         let mut temp_file = state_file.with_extension("temp");
         let temp_file_path = temp_file.path().to_owned();
         scopeguard::defer! {
@@ -1243,14 +1253,31 @@ impl StarterInner {
         let client = &self.starter_client;
         loop {
             if kind == PersistentStateKind::Queue && state_file.exists() {
-                return Ok(DownloadedPersistentStateBundle {
-                    main: state_file.clone(),
-                    parts: Vec::new(),
-                    split_depth: 0,
-                });
+                let meta = PersistentStateMeta::new(0, Vec::new());
+                match downloaded_persistent_state_bundle_size(state_file, &meta, bundle_limit) {
+                    Ok(_) => {
+                        return Ok(DownloadedPersistentStateBundle {
+                            main: state_file.clone(),
+                            parts: Vec::new(),
+                            split_depth: 0,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "removing oversized downloaded persistent queue state: {e:?}"
+                        );
+                        remove_downloaded_persistent_state_files(
+                            state_file.path(),
+                            meta_file.path(),
+                            &[],
+                        )
+                        .await;
+                        downloaded_persistent_state_bundle_size(state_file, &meta, bundle_limit)?;
+                    }
+                }
             }
 
-            let local_meta = match kind {
+            let mut local_meta = match kind {
                 PersistentStateKind::Shard => {
                     PersistentStateMeta::read_from_file(meta_file.path())?
                 }
@@ -1264,7 +1291,11 @@ impl StarterInner {
                     block_id.shard,
                     meta.split_depth,
                     meta.parts.iter().copied(),
-                ) {
+                )
+                .and_then(|_| {
+                    downloaded_persistent_state_bundle_size(state_file, meta, bundle_limit)
+                        .map(|_| ())
+                }) {
                     Ok(()) => return Ok(downloaded_persistent_state_bundle(state_file, meta)),
                     Err(e) => {
                         tracing::warn!("removing invalid downloaded persistent state files: {e:?}");
@@ -1274,27 +1305,24 @@ impl StarterInner {
                             &meta.parts,
                         )
                         .await;
+                        local_meta = None;
                     }
                 }
             }
 
             let mut pending_state = client.find_persistent_state(block_id, kind).await?;
-            let remote_meta = PersistentStateMeta::new(
-                pending_state.split_depth,
-                pending_state.parts.iter().map(|part| part.prefix).collect(),
-            );
             // the starter client is trait-based, so keep this boundary check for non-RPC providers
             match kind {
                 PersistentStateKind::Shard => {
                     validate_persistent_state_split_metadata(
                         block_id.shard,
-                        remote_meta.split_depth,
-                        remote_meta.parts.iter().copied(),
+                        pending_state.split_depth,
+                        pending_state.parts.iter().map(|part| part.prefix),
                     )?;
                 }
                 PersistentStateKind::Queue => {
                     anyhow::ensure!(
-                        remote_meta.split_depth == 0,
+                        pending_state.split_depth == 0,
                         "unexpected split depth for persistent queue"
                     );
                     anyhow::ensure!(
@@ -1303,6 +1331,10 @@ impl StarterInner {
                     );
                 }
             }
+            let remote_meta = PersistentStateMeta::new(
+                pending_state.split_depth,
+                pending_state.parts.iter().map(|part| part.prefix).collect(),
+            );
 
             // remove previously downloaded persistent shard state files
             // if local meta doe not match the remote one
@@ -1322,14 +1354,20 @@ impl StarterInner {
             }
 
             if is_downloaded_persistent_state_ready(state_file, &remote_meta) {
+                downloaded_persistent_state_bundle_size(state_file, &remote_meta, bundle_limit)?;
                 return Ok(downloaded_persistent_state_bundle(state_file, &remote_meta));
             }
+
+            let existing_size =
+                downloaded_persistent_state_bundle_size(state_file, &remote_meta, bundle_limit)?;
+            let budget = PersistentStateDownloadBudget::new(bundle_limit, existing_size)?;
 
             let parts_to_download = pending_state.parts.clone();
             let download_part = pending_state.download_part.take();
             if !state_file.exists() {
                 let output = temp_file.write(true).create(true).truncate(true).open()?;
-                _ = (pending_state.download)(output).await?;
+                let output = (pending_state.download)(budget.wrap(output)).await?;
+                drop(output.into_inner());
 
                 tokio::fs::rename(temp_file.path(), state_file.path()).await?;
             }
@@ -1355,13 +1393,24 @@ impl StarterInner {
                         .create(true)
                         .truncate(true)
                         .open()?;
-                    _ = download_part(part.clone(), output).await?;
+                    let output = download_part(part.clone(), budget.wrap(output)).await?;
+                    drop(output.into_inner());
 
                     tokio::fs::rename(temp_part_file.path(), part_file.path()).await?;
                 }
             }
 
             if is_downloaded_persistent_state_ready(state_file, &remote_meta) {
+                let actual_size = downloaded_persistent_state_bundle_size(
+                    state_file,
+                    &remote_meta,
+                    bundle_limit,
+                )?;
+                anyhow::ensure!(
+                    actual_size == budget.used(),
+                    "persistent state bundle accounting mismatch: files={actual_size}, budget={}",
+                    budget.used()
+                );
                 return Ok(downloaded_persistent_state_bundle(state_file, &remote_meta));
             }
 
@@ -1378,6 +1427,38 @@ fn is_downloaded_persistent_state_ready(
         && downloaded_persistent_state_part_files(state_file, meta)
             .iter()
             .all(|(_, file)| file.exists())
+}
+
+fn downloaded_persistent_state_bundle_size(
+    state_file: &FileBuilder,
+    meta: &PersistentStateMeta,
+    limit: u64,
+) -> Result<u64> {
+    let part_files = downloaded_persistent_state_part_files(state_file, meta);
+    let mut total = 0u64;
+    for file in std::iter::once(state_file).chain(part_files.iter().map(|(_, file)| file)) {
+        if !file.exists() {
+            continue;
+        }
+
+        let len = std::fs::metadata(file.path())
+            .with_context(|| {
+                format!(
+                    "failed to read downloaded persistent state file metadata: {}",
+                    file.path().display()
+                )
+            })?
+            .len();
+        total = total
+            .checked_add(len)
+            .context("persistent state bundle decompressed size overflow")?;
+        anyhow::ensure!(
+            total <= limit,
+            "persistent state bundle exceeds decompressed size limit: {total} > {limit}"
+        );
+    }
+
+    Ok(total)
 }
 
 fn downloaded_persistent_state_bundle(
@@ -1431,6 +1512,37 @@ async fn remove_downloaded_persistent_state_files(
     for prefix in prefixes {
         let file = state_file.with_extension(format!("part_{prefix:016x}"));
         remove_file(file.as_path()).await;
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use tycho_storage::fs::Dir;
+
+    use super::*;
+
+    #[test]
+    fn downloaded_bundle_size_is_aggregate_and_uses_actual_file_lengths() -> Result<()> {
+        const LIMIT: u64 = 1024;
+        let temp = tempfile::tempdir()?;
+        let dir = Dir::new(temp.path())?;
+        let mut main = dir.file("state");
+        let main_file = main.write(true).create(true).open()?;
+        main_file.set_len(LIMIT / 2)?;
+
+        let prefix = 0x2000000000000000;
+        let meta = PersistentStateMeta::new(1, vec![prefix]);
+        let mut part = main.with_extension(format!("part_{prefix:016x}"));
+        let part_file = part.write(true).create(true).open()?;
+        part_file.set_len(LIMIT / 2)?;
+
+        assert_eq!(
+            downloaded_persistent_state_bundle_size(&main, &meta, LIMIT)?,
+            LIMIT
+        );
+        part_file.set_len(LIMIT / 2 + 1)?;
+        assert!(downloaded_persistent_state_bundle_size(&main, &meta, LIMIT).is_err());
+        Ok(())
     }
 }
 

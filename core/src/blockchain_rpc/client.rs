@@ -25,7 +25,9 @@ use crate::overlay_client::{
 use crate::proto::blockchain::*;
 use crate::proto::overlay::BroadcastPrefix;
 use crate::storage::{PersistentStateKind, validate_persistent_state_split_metadata};
-use crate::util::downloader::{DownloaderError, DownloaderResponseHandle, download_and_decompress};
+use crate::util::downloader::{
+    DownloadProgress, DownloaderError, DownloaderResponseHandle, download_and_decompress,
+};
 
 /// A listener for self-broadcasted messages.
 ///
@@ -56,6 +58,37 @@ pub struct BlockchainRpcClientConfig {
     /// Default: 10.
     pub download_retries: usize,
 
+    /// Maximum decompressed size of block data retained in memory.
+    ///
+    /// Default: 128 MiB, above the upstream archive builder's stated ~100 MB block size.
+    pub max_block_data_size: ByteSize,
+
+    /// Maximum compressed size advertised for one block-data download.
+    ///
+    /// Default: 128 MiB, above the upstream archive builder's stated ~100 MB block size.
+    pub max_block_download_size: ByteSize,
+
+    /// Maximum compressed or decompressed size of a persistent-state download, including the
+    /// aggregate decoded size of a split-state bundle during cold boot.
+    ///
+    /// Default: 64 GiB.
+    pub max_persistent_state_download_size: ByteSize,
+
+    /// Maximum compressed or decompressed size of one archive download.
+    ///
+    /// Default: 64 GiB.
+    pub max_archive_download_size: ByteSize,
+
+    /// Minimum average compressed stream rate before switching peers. Set to 0
+    /// to disable the rate watchdog. Slow links below this rate may exhaust
+    /// cold-boot retries. Default: 256 KiB/s after the grace period.
+    pub min_stream_download_rate: ByteSize,
+
+    /// Grace period before enforcing the minimum stream download rate.
+    /// Default: 30 seconds.
+    #[serde(with = "serde_helpers::humantime")]
+    pub stream_download_grace: Duration,
+
     /// Capacity of per-request peer history.
     pub request_history_size: BlockchainRpcRequestHistorySize,
 }
@@ -66,6 +99,12 @@ impl Default for BlockchainRpcClientConfig {
             min_broadcast_timeout: Duration::from_millis(100),
             too_new_archive_threshold: 4,
             download_retries: 10,
+            max_block_data_size: ByteSize::mib(128),
+            max_block_download_size: ByteSize::mib(128),
+            max_persistent_state_download_size: ByteSize::gib(64),
+            max_archive_download_size: ByteSize::gib(64),
+            min_stream_download_rate: ByteSize::kib(256),
+            stream_download_grace: Duration::from_secs(30),
             request_history_size: Default::default(),
         }
     }
@@ -335,6 +374,8 @@ impl BlockchainRpcClient {
         };
 
         let retries = self.inner.config.download_retries;
+        let max_block_data_size = self.max_block_data_size()?;
+        let max_block_download_size = self.block_download_limit()?;
 
         download_block_inner(
             Request::from_tl(rpc::GetBlockFull { block_id: *block }),
@@ -343,6 +384,8 @@ impl BlockchainRpcClient {
             requirement,
             history,
             retries,
+            max_block_data_size,
+            max_block_download_size,
         )
         .await
     }
@@ -360,6 +403,8 @@ impl BlockchainRpcClient {
         };
 
         let retries = self.inner.config.download_retries;
+        let max_block_data_size = self.max_block_data_size()?;
+        let max_block_download_size = self.block_download_limit()?;
 
         download_block_inner(
             Request::from_tl(rpc::GetNextBlockFull {
@@ -370,8 +415,48 @@ impl BlockchainRpcClient {
             requirement,
             history,
             retries,
+            max_block_data_size,
+            max_block_download_size,
         )
         .await
+    }
+
+    fn max_block_data_size(&self) -> Result<usize, Error> {
+        usize::try_from(self.inner.config.max_block_data_size.as_u64()).map_err(|_| {
+            Error::Internal(anyhow::anyhow!(
+                "configured maximum block data size does not fit this platform"
+            ))
+        })
+    }
+
+    fn persistent_state_download_limit(&self) -> Result<NonZeroU64, Error> {
+        configured_download_limit(
+            &self.inner.config.max_persistent_state_download_size,
+            "persistent state",
+        )
+    }
+
+    pub(crate) fn persistent_state_size_limit(&self) -> u64 {
+        self.inner
+            .config
+            .max_persistent_state_download_size
+            .as_u64()
+    }
+
+    fn block_download_limit(&self) -> Result<NonZeroU64, Error> {
+        configured_download_limit(&self.inner.config.max_block_download_size, "block")
+    }
+
+    fn archive_download_limit(&self) -> Result<NonZeroU64, Error> {
+        configured_download_limit(&self.inner.config.max_archive_download_size, "archive")
+    }
+
+    fn download_progress(&self) -> Result<DownloadProgress, Error> {
+        let rate = NonZeroU64::new(self.inner.config.min_stream_download_rate.as_u64());
+        Ok(DownloadProgress {
+            grace: self.inner.config.stream_download_grace,
+            min_bytes_per_second: rate,
+        })
     }
 
     pub async fn get_key_block_proof(
@@ -429,6 +514,7 @@ impl BlockchainRpcClient {
         kind: PersistentStateKind,
     ) -> Result<PendingPersistentState, Error> {
         const NEIGHBOUR_COUNT: usize = 10;
+        let max_download_size = self.persistent_state_download_limit()?;
 
         let history = self.inner.history.get_persistent_state_info.as_ref();
 
@@ -469,6 +555,22 @@ impl BlockchainRpcClient {
 
             match info {
                 PersistentStateInfo::Found { size, chunk_size } => {
+                    if let Err(e) = validate_download_metadata(
+                        self.overlay_client(),
+                        size,
+                        chunk_size,
+                        max_download_size,
+                    ) {
+                        let neighbour = handle.reject();
+                        tracing::warn!(
+                            peer_id = %neighbour.peer_id(),
+                            ?kind,
+                            "rejected invalid persistent state chunk metadata: {e:?}",
+                        );
+                        err = Some(e);
+                        continue;
+                    }
+
                     let neighbour = handle.accept();
                     tracing::debug!(
                         peer_id = %neighbour.peer_id(),
@@ -497,6 +599,18 @@ impl BlockchainRpcClient {
                     let split_depth = split_depth.get().try_into().unwrap_or(u8::MAX);
 
                     if let Err(e) = (|| {
+                        validate_download_metadata(
+                            self.overlay_client(),
+                            size,
+                            chunk_size,
+                            max_download_size,
+                        )
+                        .map_err(anyhow::Error::from)?;
+                        validate_download_total_size(
+                            std::iter::once(size).chain(parts.iter().map(|part| part.size)),
+                            max_download_size,
+                        )
+                        .map_err(anyhow::Error::from)?;
                         anyhow::ensure!(
                             kind == PersistentStateKind::Shard,
                             "only shard state can be split into parts"
@@ -511,8 +625,18 @@ impl BlockchainRpcClient {
                         tracing::warn!(
                             peer_id = %neighbour.peer_id(),
                             ?kind,
-                            "rejected invalid persistent state split metadata: {e:?}",
+                            "rejected invalid persistent state metadata: {e:?}",
                         );
+                        if kind != PersistentStateKind::Shard
+                            || validate_persistent_state_split_metadata(
+                                block_id.shard,
+                                split_depth,
+                                parts.iter().map(|part| part.prefix),
+                            )
+                            .is_err()
+                        {
+                            neighbour.punish(crate::overlay_client::PunishReason::Malicious);
+                        }
                         err = Some(Error::Internal(e));
                         continue;
                     }
@@ -578,6 +702,8 @@ impl BlockchainRpcClient {
             tracing::debug!("finished");
         }
 
+        validate_download_chunk_size(self.overlay_client(), state.chunk_size)?;
+
         let block_id = state.block_id;
         let max_retries = self.inner.config.download_retries;
         let size = match part_shard_prefix {
@@ -588,11 +714,18 @@ impl BlockchainRpcClient {
             None => state.size,
         };
         let is_split = state.split_depth > 0;
+        let max_download_size = self.persistent_state_download_limit()?;
+        validate_download_total_size(
+            std::iter::once(state.size).chain(state.parts.iter().map(|part| part.size)),
+            max_download_size,
+        )?;
 
-        download_and_decompress(
+        let result = download_and_decompress(
             size,
             state.chunk_size,
             PARALLEL_REQUESTS,
+            max_download_size,
+            self.download_progress()?,
             output,
             |offset| {
                 tracing::debug!("downloading persistent state chunk");
@@ -635,12 +768,16 @@ impl BlockchainRpcClient {
                 Ok(output)
             },
         )
-        .await
-        .map_err(map_downloader_error)
+        .await;
+        if matches!(&result, Err(DownloaderError::SlowDownload)) {
+            state.neighbour.punish(crate::overlay_client::PunishReason::Slow);
+        }
+        result.map_err(map_downloader_error)
     }
 
     pub async fn find_archive(&self, mc_seqno: u32) -> Result<PendingArchiveResponse, Error> {
         const NEIGHBOUR_COUNT: usize = 10;
+        let max_download_size = self.archive_download_limit()?;
 
         // Get reliable neighbours with higher weight
         let history = self.inner.history.get_archive_info.as_ref();
@@ -681,6 +818,21 @@ impl BlockchainRpcClient {
                         size,
                         chunk_size,
                     } => {
+                        if let Err(e) = validate_download_metadata(
+                            self.overlay_client(),
+                            size,
+                            chunk_size,
+                            max_download_size,
+                        ) {
+                            let neighbour = handle.reject();
+                            tracing::warn!(
+                                peer_id = %neighbour.peer_id(),
+                                "rejected invalid archive chunk metadata: {e:?}",
+                            );
+                            err = Some(e);
+                            continue;
+                        }
+
                         break 'info PendingArchive {
                             id,
                             size,
@@ -735,12 +887,18 @@ impl BlockchainRpcClient {
             tracing::debug!("finished");
         }
 
+        validate_download_chunk_size(self.overlay_client(), archive.chunk_size)?;
+        let max_download_size = self.archive_download_limit()?;
+        validate_download_size(archive.size, max_download_size)?;
+
         let retries = self.inner.config.download_retries;
 
-        download_and_decompress(
+        let result = download_and_decompress(
             archive.size,
             archive.chunk_size,
             PARALLEL_REQUESTS,
+            max_download_size,
+            self.download_progress()?,
             (output, ArchiveVerifier::default()),
             |offset| {
                 let archive_id = archive.id;
@@ -778,8 +936,11 @@ impl BlockchainRpcClient {
                 Ok(output)
             },
         )
-        .await
-        .map_err(map_downloader_error)
+        .await;
+        if matches!(&result, Err(DownloaderError::SlowDownload)) {
+            archive.neighbour.punish(crate::overlay_client::PunishReason::Slow);
+        }
+        result.map_err(map_downloader_error)
     }
 }
 
@@ -866,6 +1027,8 @@ async fn download_block_inner(
     requirement: DataRequirement,
     history: Option<&RequestHistory>,
     retries: usize,
+    max_block_data_size: usize,
+    max_block_download_size: NonZeroU64,
 ) -> Result<BlockDataFullWithNeighbour, Error> {
     let response = overlay_client
         .query_raw::<BlockFull>(neighbour.clone(), req, history)
@@ -909,8 +1072,21 @@ async fn download_block_inner(
     let chunk_size = block_data.chunk_size.get();
     let block_data_size = block_data.data.len() as u32;
 
+    if target_size as u64 > max_block_download_size.get() {
+        handle.reject();
+        return Err(Error::Internal(anyhow::anyhow!(
+            "declared block download size exceeds configured limit: {target_size} > {}",
+            max_block_download_size.get()
+        )));
+    }
+
     if block_data_size > target_size || block_data_size > chunk_size {
         return Err(Error::Internal(anyhow::anyhow!("invalid first chunk")));
+    }
+
+    if let Err(error) = validate_download_chunk_size(&overlay_client, block_data.chunk_size) {
+        handle.reject();
+        return Err(error);
     }
 
     let (chunks_tx, mut chunks_rx) =
@@ -920,13 +1096,20 @@ async fn download_block_inner(
     let processing_task = tokio::task::spawn_blocking(move || {
         let _span = span.enter();
 
-        let mut zstd_decoder = ZstdDecompressStream::new(chunk_size as usize)?;
+        const OUTPUT_CHUNK_SIZE: usize = 1024 * 1024;
+
+        let mut zstd_decoder = ZstdDecompressStream::new_bounded(OUTPUT_CHUNK_SIZE)?;
 
         // Buffer for decompressed data
         let mut decompressed = Vec::new();
 
         // Decompress chunk
-        zstd_decoder.write(block_data.data.as_ref(), &mut decompressed)?;
+        decode_block_chunk(
+            &mut zstd_decoder,
+            block_data.data.as_ref(),
+            &mut decompressed,
+            max_block_data_size,
+        )?;
 
         // Receive and process chunks
         let mut downloaded = block_data.data.len() as u32;
@@ -937,7 +1120,9 @@ async fn download_block_inner(
 
             anyhow::ensure!(chunk.len() <= chunk_size as usize, "received invalid chunk");
 
-            downloaded += chunk.len() as u32;
+            downloaded = downloaded
+                .checked_add(chunk.len() as u32)
+                .ok_or_else(|| anyhow::anyhow!("downloaded block size overflow"))?;
             tracing::debug!(
                 downloaded = %bytesize::ByteSize::b(downloaded as _),
                 "got block data chunk"
@@ -946,7 +1131,12 @@ async fn download_block_inner(
             anyhow::ensure!(downloaded <= target_size, "received too many chunks");
 
             // Decompress chunk
-            zstd_decoder.write(chunk.as_ref(), &mut decompressed)?;
+            decode_block_chunk(
+                &mut zstd_decoder,
+                chunk.as_ref(),
+                &mut decompressed,
+                max_block_data_size,
+            )?;
 
             ScopeGuard::into_inner(guard).accept(); // defuse the guard
         }
@@ -955,6 +1145,7 @@ async fn download_block_inner(
             target_size == downloaded,
             "block size mismatch (target size: {target_size}; downloaded: {downloaded})",
         );
+        zstd_decoder.finish()?;
 
         Ok(decompressed)
     });
@@ -976,7 +1167,16 @@ async fn download_block_inner(
         .buffered(PARALLEL_REQUESTS);
 
     let mut stream = std::pin::pin!(stream);
-    while let Some(chunk) = stream.next().await.transpose()? {
+    while let Some(result) = stream.next().await {
+        let chunk = match result {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                drop(chunks_tx);
+                let _ = processing_task.await;
+                handle.reject();
+                return Err(error);
+            }
+        };
         if chunks_tx.send(chunk).await.is_err() {
             break;
         }
@@ -984,11 +1184,23 @@ async fn download_block_inner(
 
     drop(chunks_tx);
 
-    let block_data = processing_task
-        .await
-        .map_err(|e| Error::Internal(anyhow::anyhow!("Failed to join blocking task: {e}")))?
-        .map(Bytes::from)
-        .map_err(Error::Internal)?;
+    let processing_result = match processing_task.await {
+        Ok(result) => result,
+        Err(_error) => {
+            handle.reject();
+            return Err(Error::Internal(anyhow::anyhow!(
+                "block download processing task panicked"
+            )));
+        }
+    };
+
+    let block_data = match processing_result {
+        Ok(data) => Bytes::from(data),
+        Err(error) => {
+            handle.reject();
+            return Err(Error::Internal(error));
+        }
+    };
 
     handle.accept();
 
@@ -1050,12 +1262,121 @@ fn map_downloader_error(e: DownloaderError<Error>) -> Error {
     }
 }
 
+fn decode_block_chunk(
+    decoder: &mut ZstdDecompressStream<'_>,
+    compressed: &[u8],
+    decompressed: &mut Vec<u8>,
+    max_block_data_size: usize,
+) -> Result<()> {
+    let result = decoder.write_chunks(compressed, |output| {
+        let new_len = decompressed
+            .len()
+            .checked_add(output.len())
+            .unwrap_or(usize::MAX);
+        if new_len > max_block_data_size {
+            return std::ops::ControlFlow::Break(
+                BlockDataSizeLimitExceeded {
+                    size: new_len,
+                    limit: max_block_data_size,
+                }
+                .into(),
+            );
+        }
+
+        decompressed.extend_from_slice(output);
+        std::ops::ControlFlow::Continue(())
+    })?;
+
+    match result {
+        std::ops::ControlFlow::Continue(()) => Ok(()),
+        std::ops::ControlFlow::Break(error) => Err(error),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("decompressed block data exceeds configured limit: {size} > {limit}")]
+struct BlockDataSizeLimitExceeded {
+    size: usize,
+    limit: usize,
+}
+
+fn configured_download_limit(limit: &ByteSize, name: &'static str) -> Result<NonZeroU64, Error> {
+    NonZeroU64::new(limit.as_u64()).ok_or_else(|| {
+        Error::Internal(anyhow::anyhow!(
+            "configured maximum {name} download size must be non-zero"
+        ))
+    })
+}
+
+fn validate_download_size(size: NonZeroU64, limit: NonZeroU64) -> Result<(), Error> {
+    if size > limit {
+        return Err(Error::Internal(anyhow::anyhow!(
+            "declared download size exceeds configured limit: {} > {}",
+            size.get(),
+            limit.get(),
+        )));
+    }
+    Ok(())
+}
+
+fn validate_download_total_size(
+    sizes: impl IntoIterator<Item = NonZeroU64>,
+    limit: NonZeroU64,
+) -> Result<(), Error> {
+    let mut total = 0u64;
+    for size in sizes {
+        total = total.checked_add(size.get()).ok_or_else(|| {
+            Error::Internal(anyhow::anyhow!("declared aggregate download size overflow"))
+        })?;
+        if total > limit.get() {
+            return Err(Error::Internal(anyhow::anyhow!(
+                "declared aggregate download size exceeds configured limit: {} > {}",
+                total,
+                limit.get(),
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_download_metadata(
+    overlay_client: &PublicOverlayClient,
+    size: NonZeroU64,
+    chunk_size: NonZeroU32,
+    limit: NonZeroU64,
+) -> Result<(), Error> {
+    validate_download_chunk_size(overlay_client, chunk_size)?;
+    const MIN_MULTI_CHUNK_SIZE: u32 = 64 * 1024;
+    if size.get() > chunk_size.get() as u64 && chunk_size.get() < MIN_MULTI_CHUNK_SIZE {
+        return Err(Error::Internal(anyhow::anyhow!(
+            "stream chunk size is too small: {} < {MIN_MULTI_CHUNK_SIZE}",
+            chunk_size.get()
+        )));
+    }
+    validate_download_size(size, limit)
+}
+
+fn validate_download_chunk_size(
+    overlay_client: &PublicOverlayClient,
+    chunk_size: NonZeroU32,
+) -> Result<(), Error> {
+    let chunk_size = chunk_size.get() as usize;
+    let max_frame_size = overlay_client.network().max_frame_size();
+    if chunk_size > max_frame_size {
+        return Err(Error::Internal(anyhow::anyhow!(
+            "download chunk size exceeds network frame limit: {chunk_size} > {max_frame_size}"
+        )));
+    }
+    Ok(())
+}
+
 // TODO: Move info config?
 const PARALLEL_REQUESTS: NonZeroUsize = NonZeroUsize::new(10).unwrap();
 
 #[cfg(test)]
 mod tests {
-    use rand::RngCore;
+    use rand::prelude::StdRng;
+    use rand::{RngCore, SeedableRng};
     use tycho_network::PeerId;
     use tycho_util::compression::zstd_compress;
 
@@ -1084,6 +1405,8 @@ mod tests {
             NonZeroU64::new(compressed_data.len() as _).unwrap(),
             NonZeroU32::new(CHUNK_SIZE as _).unwrap(),
             PARALLEL_REQUESTS,
+            NonZeroU64::new(64 * 1024 * 1024).unwrap(),
+            DownloadProgress::default(),
             Vec::new(),
             |offset| {
                 assert_eq!(offset % CHUNK_SIZE as u64, 0);
@@ -1103,6 +1426,167 @@ mod tests {
         .await?;
         assert_eq!(received, original_data);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_compressed_with_prefix_is_chunk_independent() -> Result<()> {
+        let neighbour = Neighbour::new(PeerId([0; 32]), u32::MAX, &Duration::from_millis(100));
+
+        // Keep the compressible prefix above the old 64 MiB prefix allowance. Decoding must not
+        // depend on network chunking.
+        let mut original_data = vec![0u8; 66 * 1024 * 1024];
+        let mut random_tail = vec![0u8; 16 * 1024 * 1024];
+        StdRng::seed_from_u64(43).fill_bytes(&mut random_tail);
+        original_data.extend_from_slice(&random_tail);
+
+        let mut compressed_data = Vec::new();
+        zstd_compress(&original_data, &mut compressed_data, 3);
+        assert!(original_data.len() < compressed_data.len() * 10);
+        let compressed_data = Bytes::from(compressed_data);
+
+        for chunk_size in [128 * 1024, 1024 * 1024] {
+            let received = download_and_decompress(
+                NonZeroU64::new(compressed_data.len() as _).unwrap(),
+                NonZeroU32::new(chunk_size).unwrap(),
+                PARALLEL_REQUESTS,
+                NonZeroU64::new(128 * 1024 * 1024).unwrap(),
+                DownloadProgress::default(),
+                Vec::new(),
+                |offset| {
+                    let from = offset as usize;
+                    let to = std::cmp::min(from + chunk_size as usize, compressed_data.len());
+                    let chunk = compressed_data.slice(from..to);
+                    let handle =
+                        QueryResponseHandle::with_roundtrip_ms(neighbour.clone(), 100, None);
+                    futures_util::future::ready(Ok::<_, StubError>((handle, chunk)))
+                },
+                |result, chunk| {
+                    result.extend_from_slice(chunk);
+                    Ok(())
+                },
+                Ok,
+            )
+            .await?;
+
+            assert_eq!(received, original_data);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_rejects_declared_size_above_absolute_limit_before_requests() -> Result<()> {
+        let neighbour = Neighbour::new(PeerId([0; 32]), u32::MAX, &Duration::from_millis(100));
+        let result = download_and_decompress(
+            NonZeroU64::new(2).unwrap(),
+            NonZeroU32::new(1).unwrap(),
+            PARALLEL_REQUESTS,
+            NonZeroU64::new(1).unwrap(),
+            DownloadProgress::default(),
+            Vec::<u8>::new(),
+            |_offset| {
+                let handle = QueryResponseHandle::with_roundtrip_ms(neighbour.clone(), 100, None);
+                futures_util::future::ready(Ok::<_, StubError>((handle, Bytes::new())))
+            },
+            |_result, _chunk| Ok(()),
+            Ok,
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(DownloaderError::DeclaredSizeLimitExceeded {
+                target_size: 2,
+                limit: 1,
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn download_rejects_aggregate_split_state_size_above_absolute_limit() {
+        let result = validate_download_total_size(
+            [
+                NonZeroU64::new(40).unwrap(),
+                NonZeroU64::new(30).unwrap(),
+                NonZeroU64::new(31).unwrap(),
+            ],
+            NonZeroU64::new(100).unwrap(),
+        );
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn download_compressed_accepts_above_tenfold_expansion() -> Result<()> {
+        let neighbour = Neighbour::new(PeerId([0; 32]), u32::MAX, &Duration::from_millis(100));
+        let original_data = vec![0u8; 2 * 1024 * 1024];
+        let mut compressed_data = Vec::new();
+        zstd_compress(&original_data, &mut compressed_data, 3);
+        assert!(original_data.len() > compressed_data.len() * 10);
+        let compressed_data = Bytes::from(compressed_data);
+
+        const CHUNK_SIZE: usize = 128 * 1024;
+        let received = download_and_decompress(
+            NonZeroU64::new(compressed_data.len() as _).unwrap(),
+            NonZeroU32::new(CHUNK_SIZE as _).unwrap(),
+            PARALLEL_REQUESTS,
+            NonZeroU64::new(3 * 1024 * 1024).unwrap(),
+            DownloadProgress::default(),
+            Vec::new(),
+            |offset| {
+                let from = offset as usize;
+                let to = std::cmp::min(from + CHUNK_SIZE, compressed_data.len());
+                let chunk = compressed_data.slice(from..to);
+                let handle = QueryResponseHandle::with_roundtrip_ms(neighbour.clone(), 100, None);
+                futures_util::future::ready(Ok::<_, StubError>((handle, chunk)))
+            },
+            |result, chunk| {
+                result.extend_from_slice(chunk);
+                Ok(())
+            },
+            Ok,
+        )
+        .await?;
+
+        assert_eq!(received, original_data);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_compressed_rejects_absolute_expansion_limit() -> Result<()> {
+        let neighbour = Neighbour::new(PeerId([0; 32]), u32::MAX, &Duration::from_millis(100));
+        let original_data = vec![0u8; 2 * 1024 * 1024];
+        let mut compressed_data = Vec::new();
+        zstd_compress(&original_data, &mut compressed_data, 3);
+        let compressed_data = Bytes::from(compressed_data);
+
+        const CHUNK_SIZE: usize = 128 * 1024;
+        let result = download_and_decompress(
+            NonZeroU64::new(compressed_data.len() as _).unwrap(),
+            NonZeroU32::new(CHUNK_SIZE as _).unwrap(),
+            PARALLEL_REQUESTS,
+            NonZeroU64::new(1024 * 1024).unwrap(),
+            DownloadProgress::default(),
+            Vec::new(),
+            |offset| {
+                let from = offset as usize;
+                let to = std::cmp::min(from + CHUNK_SIZE, compressed_data.len());
+                let chunk = compressed_data.slice(from..to);
+                let handle = QueryResponseHandle::with_roundtrip_ms(neighbour.clone(), 100, None);
+                futures_util::future::ready(Ok::<_, StubError>((handle, chunk)))
+            },
+            |result, chunk| {
+                result.extend_from_slice(chunk);
+                Ok(())
+            },
+            Ok,
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(DownloaderError::DecompressionLimitExceeded { limit: 1048576, .. })
+        ));
         Ok(())
     }
 }

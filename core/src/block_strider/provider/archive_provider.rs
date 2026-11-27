@@ -26,6 +26,7 @@ use crate::overlay_client::{Error, Neighbour, PunishReason};
 #[cfg(feature = "s3")]
 use crate::s3::S3Client;
 use crate::storage::CoreStorage;
+use crate::util::downloader::DECOMPRESSION_RATIO_LIMIT;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -565,12 +566,24 @@ pub struct ArchiveDownloadContext<'a> {
 
 impl<'a> ArchiveDownloadContext<'a> {
     pub fn get_archive_writer(&self, size: NonZeroU64) -> Result<TargetWriter> {
-        Ok(if size.get() > self.memory_threshold.as_u64() {
-            let file = self.storage.context().temp_files().unnamed_file().open()?;
-            TargetWriter::File(std::io::BufWriter::new(file))
-        } else {
-            TargetWriter::Bytes(BytesMut::new().writer())
-        })
+        Ok(
+            if size.get().saturating_mul(DECOMPRESSION_RATIO_LIMIT) > self.memory_threshold.as_u64()
+            {
+                let file = self.storage.context().temp_files().unnamed_file().open()?;
+                TargetWriter::File(std::io::BufWriter::new(file))
+            } else {
+                let file = self.storage.context().temp_files().unnamed_file().open()?;
+                TargetWriter::SpillableBytes {
+                    writer: BytesMut::new().writer(),
+                    limit: self
+                        .memory_threshold
+                        .as_u64()
+                        .try_into()
+                        .unwrap_or(usize::MAX),
+                    file: Some(std::io::BufWriter::new(file)),
+                }
+            },
+        )
     }
 
     pub fn estimate_archive_id(&self, mc_seqno: u32) -> u32 {
@@ -893,5 +906,26 @@ impl SyncTracker {
         );
 
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::CoreStorageConfig;
+
+    #[tokio::test]
+    async fn archive_writer_accounts_for_allowed_decompression() -> Result<()> {
+        let (ctx, _dir) = tycho_storage::StorageContext::new_temp().await?;
+        let storage = CoreStorage::open(ctx, CoreStorageConfig::new_potato()).await?;
+        let context = ArchiveDownloadContext {
+            storage: &storage,
+            memory_threshold: ByteSize::b(100),
+        };
+        let expanded = context.get_archive_writer(NonZeroU64::new(20).unwrap())?;
+        assert!(matches!(expanded, TargetWriter::File(_)));
+        let small = context.get_archive_writer(NonZeroU64::new(5).unwrap())?;
+        assert!(matches!(small, TargetWriter::SpillableBytes { .. }));
+        Ok(())
     }
 }

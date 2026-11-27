@@ -1057,6 +1057,79 @@ mod test {
     }
 
     #[tokio::test]
+    async fn highly_compressible_block_parts_survive_reads_archive_and_reopen() -> Result<()> {
+        let (db, handles, temp_dir) = create_temp_db_and_handles().await?;
+        let storage = BlobStorage::new(db.clone(), handles.clone(), temp_dir.path(), false).await?;
+        let id = create_test_block_id(1);
+        let handle = create_handle_with_flags(id, BlockFlags::HAS_ALL_BLOCK_PARTS, &handles);
+        handles.store_handle(&handle, true);
+        let data = vec![0u8; 64 * 1024];
+        for ty in [
+            ArchiveEntryType::Block,
+            ArchiveEntryType::Proof,
+            ArchiveEntryType::QueueDiff,
+        ] {
+            store_block_data(&storage.blocks, PackageEntryKey::from((id, ty)), &data).await?;
+        }
+        let compressed = storage.blocks.get(&PackageEntryKey::block(&id))?.unwrap();
+        assert!(data.len() > compressed.len() * 10);
+
+        for ty in [
+            ArchiveEntryType::Block,
+            ArchiveEntryType::Proof,
+            ArchiveEntryType::QueueDiff,
+        ] {
+            let key = PackageEntryKey::from((id, ty));
+            assert_eq!(
+                storage.get_block_data_decompressed(&handle, &key).await?,
+                data
+            );
+            assert_eq!(
+                storage.blocking_get_block_data_decompressed(&handle, &key)?,
+                data
+            );
+        }
+
+        storage.move_into_archive(&handle, false).await?;
+        let next_id = create_test_block_id(101);
+        let next_handle =
+            create_handle_with_flags(next_id, BlockFlags::HAS_ALL_BLOCK_PARTS, &handles);
+        handles.store_handle(&next_handle, true);
+        store_all_block_parts(&storage, &next_id).await?;
+        storage.move_into_archive(&next_handle, false).await?;
+        storage.wait_for_archive_commit().await?;
+        assert!(storage.get_archive_full(1).await?.is_some());
+        drop(storage);
+
+        let reopened = BlobStorage::new(db, handles, temp_dir.path(), false).await?;
+        assert_eq!(
+            reopened
+                .get_block_data_decompressed(&handle, &PackageEntryKey::block(&id))
+                .await?,
+            data
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn highly_compressible_large_part_survives_streamed_local_read() -> Result<()> {
+        let (storage, _temp_dir) = create_test_storage().await?;
+        let id = create_test_block_id(1);
+        let handle = create_handle_with_flags(
+            id,
+            BlockFlags::HAS_ALL_BLOCK_PARTS,
+            &storage.block_handle_storage,
+        );
+        let data = vec![0u8; 2 * 1024 * 1024];
+        let key = PackageEntryKey::block(&id);
+        store_block_data(&storage.blocks, key, &data).await?;
+        assert!(data.len() > storage.blocks.get(&key)?.unwrap().len() * 10);
+        assert_eq!(storage.get_block_data_decompressed(&handle, &key).await?, data);
+        assert_eq!(storage.blocking_get_block_data_decompressed(&handle, &key)?, data);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_archive_override_mechanism() -> Result<()> {
         let (storage, _temp_dir) = create_test_storage().await?;
 

@@ -1,6 +1,7 @@
 use std::fmt::{Debug, Display, Formatter};
 use std::io::Write;
 use std::mem::ManuallyDrop;
+use std::ops::ControlFlow;
 
 use zstd_safe::{CCtx, CParameter, DCtx, InBuffer, OutBuffer, ResetDirective, get_error_name};
 
@@ -32,12 +33,6 @@ impl<'a> ZstdDecompress<'a> {
                 decompressed_size,
                 input_size: input.len(),
             }),
-            _ if decompressed_size > input.len().saturating_mul(10) as u64 => {
-                Err(ZstdError::SuspiciousCompressionRatio {
-                    compressed_size: input.len(),
-                    decompressed_size,
-                })
-            }
             _ => Ok(Some(decompressed_size)),
         }
     }
@@ -62,19 +57,24 @@ impl<'a> ZstdDecompress<'a> {
     }
 
     pub fn decompress(self, output: &mut Vec<u8>) -> Result<()> {
-        const MAX_SAFE_RESERVE: usize = 1 << 30; // 1 GB
+        const MAX_SAFE_RESERVE: usize = 1 << 20;
 
         output.clear();
         if self.input.is_empty() {
             return Ok(());
         }
 
-        if let Some(decompressed_size) = self.decompressed_size {
-            output.reserve(std::cmp::min(decompressed_size as usize, MAX_SAFE_RESERVE));
+        if let Some(decompressed_size) = self.decompressed_size
+            && decompressed_size <= MAX_SAFE_RESERVE as u64
+        {
+            output.reserve(decompressed_size as usize);
             zstd_safe::decompress(output, self.input).map_err(ZstdError::from_raw)?;
             Ok(())
         } else {
-            ZstdDecompressStream::new(self.input.len())?.write(self.input, output)
+            // The header is untrusted for allocation. Grow with decoded output instead.
+            let mut stream = ZstdDecompressStream::new(MAX_SAFE_RESERVE)?;
+            stream.write(self.input, output)?;
+            stream.finish()
         }
     }
 }
@@ -311,53 +311,138 @@ impl ZstdCompressStream<'_> {
 pub struct ZstdDecompressStream<'s> {
     dctx: DCtx<'s>,
     resize_by: usize,
+    output_chunk: Vec<u8>,
     finished: bool,
+    failed: bool,
 }
 
 impl ZstdDecompressStream<'_> {
     pub fn new(resize_by: usize) -> Result<Self> {
+        if resize_by == 0 {
+            return Err(ZstdError::InvalidOutputBufferSize);
+        }
+
         let mut dctx = DCtx::create();
         dctx.init().map_err(ZstdError::from_raw)?;
 
         Ok(Self {
             dctx,
             resize_by,
+            output_chunk: Vec::new(),
             finished: false,
+            failed: false,
         })
     }
 
+    /// Creates a streaming decoder with fixed-size output pieces.
+    /// `output_chunk_size` is the largest Rust output scratch allocation made by
+    /// [`Self::write_chunks`].
+    pub fn new_bounded(output_chunk_size: usize) -> Result<Self> {
+        if output_chunk_size == 0 {
+            return Err(ZstdError::InvalidOutputBufferSize);
+        }
+
+        let mut dctx = DCtx::create();
+        dctx.init().map_err(ZstdError::from_raw)?;
+
+        Ok(Self {
+            dctx,
+            resize_by: output_chunk_size,
+            output_chunk: Vec::new(),
+            finished: false,
+            failed: false,
+        })
+    }
+
+    /// Decompresses trusted streamed input into a caller-owned growing buffer.
+    ///
+    /// This method has no output-size policy. Untrusted streams should use a decoder constructed
+    /// with [`Self::new_bounded`] and consume fixed-size pieces through [`Self::write_chunks`].
     pub fn write(&mut self, compressed: &[u8], decompress_buffer: &mut Vec<u8>) -> Result<()> {
+        self.write_chunks(compressed, |output| {
+            decompress_buffer.extend_from_slice(output);
+            ControlFlow::<()>::Continue(())
+        })
+        .map(|_| ())
+    }
+
+    /// Decompresses into fixed-size pieces and delivers each piece before reusing the scratch
+    /// buffer. The callback can stop decoding with [`ControlFlow::Break`], which lets callers
+    /// enforce an absolute object or output policy before retaining or writing the piece.
+    ///
+    /// This method deliberately does not infer an expansion policy from input-call boundaries.
+    /// Callers must track the complete stream and enforce their policy independently of network
+    /// chunking.
+    pub fn write_chunks<B>(
+        &mut self,
+        compressed: &[u8],
+        mut consume: impl FnMut(&[u8]) -> ControlFlow<B>,
+    ) -> Result<ControlFlow<B>> {
+        if self.failed {
+            return Err(ZstdError::StreamFailed);
+        }
+        if compressed.is_empty() {
+            return Ok(ControlFlow::Continue(()));
+        }
         if self.finished {
             return Err(ZstdError::StreamAlreadyFinished);
         }
-        if compressed.is_empty() {
-            return Ok(());
+
+        if self.output_chunk.len() != self.resize_by {
+            self.output_chunk.resize(self.resize_by, 0);
         }
 
         let mut input = InBuffer::around(compressed);
-
         loop {
-            let start = decompress_buffer.len();
-            if decompress_buffer.spare_capacity_mut().len() < self.resize_by {
-                decompress_buffer.reserve(self.resize_by);
+            let (remaining, written) = {
+                let mut output = OutBuffer::around(self.output_chunk.as_mut_slice());
+                let remaining = match self.dctx.decompress_stream(&mut output, &mut input) {
+                    Ok(remaining) => remaining,
+                    Err(error) => {
+                        self.failed = true;
+                        return Err(ZstdError::from_raw(error));
+                    }
+                };
+                (remaining, output.pos())
+            };
+
+            if written != 0
+                && let ControlFlow::Break(value) = consume(&self.output_chunk[..written])
+            {
+                self.failed = true;
+                return Ok(ControlFlow::Break(value));
             }
 
-            // all input was read, chunky boy wants more
-            if input.pos() == input.src.len() {
-                break Ok(());
-            }
-
-            let mut output = OutBuffer::around_pos(decompress_buffer, start);
-            let read = self
-                .dctx
-                .decompress_stream(&mut output, &mut input)
-                .map_err(ZstdError::from_raw)?;
-
-            // when a frame is completely decoded and fully flushed,
-            if read == 0 {
+            if remaining == 0 {
+                if input.pos() != input.src.len() {
+                    self.failed = true;
+                    return Err(ZstdError::TrailingData);
+                }
                 self.finished = true;
-                break Ok(());
+                return Ok(ControlFlow::Continue(()));
             }
+
+            // A full output buffer can leave decoded bytes pending even after all supplied input
+            // was consumed. Keep flushing until zstd produces a partial buffer and needs more
+            // input. This makes output independent of the caller's input chunk boundaries.
+            if input.pos() == input.src.len() && written < self.resize_by {
+                return Ok(ControlFlow::Continue(()));
+            }
+        }
+    }
+
+    /// Verifies that exactly one frame was completely decoded and flushed.
+    ///
+    /// This must be called after the final input byte. A successful `write` only means that all
+    /// bytes supplied in that call were consumed; zstd may still require more input to complete
+    /// the frame.
+    pub fn finish(&self) -> Result<()> {
+        if self.failed {
+            Err(ZstdError::StreamFailed)
+        } else if self.finished {
+            Ok(())
+        } else {
+            Err(ZstdError::IncompleteFrame)
         }
     }
 
@@ -368,6 +453,7 @@ impl ZstdDecompressStream<'_> {
             .reset(ResetDirective::SessionOnly)
             .map_err(ZstdError::from_raw)?;
         self.finished = false;
+        self.failed = false;
 
         Ok(())
     }
@@ -378,14 +464,6 @@ pub enum ZstdError {
     #[error("Zstd error: {0}")]
     Raw(#[from] RawCompressorError),
 
-    #[error(
-        "Suspicious compression ratio detected: compressed size: {compressed_size}, decompressed size: {decompressed_size}"
-    )]
-    SuspiciousCompressionRatio {
-        compressed_size: usize,
-        decompressed_size: u64,
-    },
-
     #[error("Invalid decompressed size: {decompressed_size}, input size: {input_size}")]
     InvalidDecompressedSize {
         decompressed_size: u64,
@@ -394,6 +472,18 @@ pub enum ZstdError {
 
     #[error("Stream already finished")]
     StreamAlreadyFinished,
+
+    #[error("Compressed stream ended before the zstd frame was complete")]
+    IncompleteFrame,
+
+    #[error("Compressed stream contains trailing data or multiple frames")]
+    TrailingData,
+
+    #[error("Compressed stream decoder is in a failed state")]
+    StreamFailed,
+
+    #[error("Streaming decompression output buffer size must be non-zero")]
+    InvalidOutputBufferSize,
 }
 
 impl From<ZstdError> for std::io::Error {
@@ -530,18 +620,25 @@ mod tests {
             streaming_decoder
                 .write(&result_buf, &mut decompressed)
                 .unwrap();
+            streaming_decoder.finish().unwrap();
             decompressed
         };
         assert_eq!(input, decompressed);
     }
 
     #[test]
-    fn test_dos() {
+    fn test_invalid_frames() {
         for malicious in malicious_files() {
-            if zstd_decompress_simple(&malicious).is_ok() {
-                panic!("Malicious file was decompressed successfully");
-            }
+            assert!(zstd_decompress_simple(&malicious).is_err());
         }
+    }
+
+    #[test]
+    fn test_high_compression_ratio_is_valid() {
+        let original = vec![b'A'; 1_000_000];
+        let compressed = encode_all(&original, 3).unwrap();
+        assert!(original.len() > compressed.len() * 10);
+        assert_eq!(zstd_decompress_simple(&compressed).unwrap(), original);
     }
 
     fn malicious_files() -> Vec<Vec<u8>> {
@@ -556,19 +653,12 @@ mod tests {
             b"This content is actually longer than claimed",
         ));
 
-        // 3. Extremely high compression ratio
-        let large_content = vec![b'A'; 1_000_000];
-        files.push(create_malicious_zstd(
-            large_content.len() as u64,
-            &large_content,
-        ));
-
-        // 4. Invalid content size
+        // 3. Invalid content size
         files.push(vec![
             0x28, 0xB5, 0x2F, 0xFD, 0x40, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
         ]);
 
-        // 5. Truncated file
+        // 4. Truncated file
         let truncated_content = b"This file will be truncated";
         let mut truncated_compressed = encode_all(truncated_content.as_slice(), 3).unwrap();
         truncated_compressed.truncate(truncated_compressed.len() / 2);
@@ -613,8 +703,102 @@ mod tests {
         for chunk in compressed.chunks(1024) {
             decompressor.write(chunk, &mut decompressed).unwrap();
         }
+        decompressor.finish().unwrap();
 
         assert_eq!(data, decompressed);
+    }
+
+    #[test]
+    fn bounded_streaming_is_independent_of_input_chunking() {
+        let mut original = vec![0u8; 2 * 1024 * 1024];
+        let mut random_tail = vec![0u8; 4 * 1024 * 1024];
+        StdRng::seed_from_u64(43).fill_bytes(&mut random_tail);
+        original.extend_from_slice(&random_tail);
+        let compressed = encode_all(&original, 3).unwrap();
+        assert!(original.len() > compressed.len());
+
+        let mut decompressed = Vec::new();
+        let mut stream = ZstdDecompressStream::new_bounded(1024 * 1024).unwrap();
+
+        for chunk in compressed.chunks(128 * 1024) {
+            assert!(matches!(
+                stream
+                    .write_chunks(chunk, |output| {
+                        decompressed.extend_from_slice(output);
+                        ControlFlow::<()>::Continue(())
+                    })
+                    .unwrap(),
+                ControlFlow::Continue(())
+            ));
+        }
+        stream.finish().unwrap();
+        assert_eq!(decompressed, original);
+    }
+
+    #[test]
+    fn streaming_decoder_requires_one_complete_frame_without_trailing_data() {
+        let original = b"strict streamed zstd frame boundary";
+        let compressed = encode_all(original, 3).unwrap();
+
+        for split in 0..=compressed.len() {
+            let mut output = Vec::new();
+            let mut stream = ZstdDecompressStream::new_bounded(7).unwrap();
+            stream.write(&compressed[..split], &mut output).unwrap();
+            stream.write(&compressed[split..], &mut output).unwrap();
+            stream.finish().unwrap();
+            assert_eq!(output, original, "valid frame failed at split {split}");
+        }
+
+        for end in 0..compressed.len() {
+            let mut output = Vec::new();
+            let mut stream = ZstdDecompressStream::new_bounded(7).unwrap();
+            let write_result = stream.write(&compressed[..end], &mut output);
+            assert!(
+                write_result.is_err() || stream.finish().is_err(),
+                "truncated frame was accepted at length {end}"
+            );
+        }
+
+        let mut with_suffix = compressed.clone();
+        with_suffix.extend_from_slice(b"suffix");
+        let mut output = Vec::new();
+        let mut stream = ZstdDecompressStream::new_bounded(7).unwrap();
+        assert!(matches!(
+            stream.write(&with_suffix, &mut output),
+            Err(ZstdError::TrailingData)
+        ));
+        assert!(matches!(stream.finish(), Err(ZstdError::StreamFailed)));
+
+        let mut output = Vec::new();
+        let mut stream = ZstdDecompressStream::new_bounded(7).unwrap();
+        stream.write(&compressed, &mut output).unwrap();
+        stream.finish().unwrap();
+        stream.write(&[], &mut output).unwrap();
+        assert!(matches!(
+            stream.write(b"suffix", &mut output),
+            Err(ZstdError::StreamAlreadyFinished)
+        ));
+
+        let mut concatenated = compressed.clone();
+        concatenated.extend_from_slice(&compressed);
+        let mut output = Vec::new();
+        let mut stream = ZstdDecompressStream::new_bounded(7).unwrap();
+        assert!(matches!(
+            stream.write(&concatenated, &mut output),
+            Err(ZstdError::TrailingData)
+        ));
+
+        let empty_frame = encode_all(&[], 3).unwrap();
+        let mut output = Vec::new();
+        let mut stream = ZstdDecompressStream::new_bounded(1).unwrap();
+        stream.write(&empty_frame, &mut output).unwrap();
+        stream.finish().unwrap();
+        assert!(output.is_empty());
+
+        stream.reset().unwrap();
+        stream.write(&compressed, &mut output).unwrap();
+        stream.finish().unwrap();
+        assert_eq!(output, original);
     }
 
     #[test]
@@ -665,6 +849,7 @@ mod tests {
 
                     decompressed.extend_from_slice(&decompressed_chunk);
                 }
+                stream.finish().unwrap();
 
                 assert_eq!(decompressed, original);
             }
