@@ -101,22 +101,9 @@ impl<'a> QueueStateWriter<'a> {
             anyhow::bail!(Cancelled);
         }
 
-        let states_dir = self.states_dir;
-
-        let temp_file_name = Self::temp_file_name(self.block_id);
-        scopeguard::defer! {
-            states_dir.remove_file(&temp_file_name).ok();
-        }
-
-        // Create and write to the temporary file
-        let file = states_dir
-            .file(&temp_file_name)
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open()?;
-        let file = ZstdCompressedFile::new(file, Self::COMPRESSION_LEVEL, FILE_BUFFER_LEN)?;
-
+        // Stage the uncompressed TL stream so the emitted chunk count can be
+        // written before compression. The temporary file is removed on drop.
+        let file = tempfile::tempfile_in(self.states_dir.path())?;
         let mut buffer = BufWriter::with_capacity(FILE_BUFFER_LEN, file);
 
         // Write file magic
@@ -131,18 +118,20 @@ impl<'a> QueueStateWriter<'a> {
             status.context("failed to write queue state header")?;
         }
 
-        // Count the number of message roots
-        let mut cell_count = 0;
-        for diff in &self.state.queue_diffs {
-            cell_count += diff.messages.len();
-        }
-
-        let chunk_count = cell_count.div_ceil(MAX_ROOTS_PER_CHUNK);
-        buffer.write_all(&(chunk_count as u32).to_le_bytes())?;
+        let cell_count = self
+            .state
+            .queue_diffs
+            .iter()
+            .map(|diff| diff.messages.len())
+            .sum();
+        let chunk_count_offset = buffer.stream_position()?;
+        buffer.write_all(&0u32.to_le_bytes())?;
+        let mut chunk_count = 0u32;
 
         let mut bump = Bump::new();
 
         // TODO: Balance the chunk size to contain at most N bytes instead
+        let cancel_flag = cancelled;
         let mut cancelled = cancelled.map(|c| c.debounce(1000));
         let mut iter = self.messages.into_iter().flatten();
         loop {
@@ -177,6 +166,10 @@ impl<'a> QueueStateWriter<'a> {
                 break;
             }
 
+            chunk_count = chunk_count
+                .checked_add(1)
+                .context("too many queue state chunks")?;
+
             // "BigBytes" goes here
 
             // Write the total BOC size in bytes (u32 LE)
@@ -195,17 +188,13 @@ impl<'a> QueueStateWriter<'a> {
 
         drop(bump);
 
-        match buffer.into_inner() {
-            Ok(file) => {
-                file.finish()?.flush()?;
-            }
-            Err(e) => return Err(e.into_error()).context("failed to flush the compressed buffer"),
-        }
-
-        states_dir
-            .file(&temp_file_name)
-            .rename(Self::file_name(self.block_id))
-            .map_err(Into::into)
+        let mut file = match buffer.into_inner() {
+            Ok(file) => file,
+            Err(e) => return Err(e.into_error()).context("failed to flush queue state buffer"),
+        };
+        file.seek(SeekFrom::Start(chunk_count_offset))?;
+        file.write_all(&chunk_count.to_le_bytes())?;
+        Self::write_file(self.states_dir, self.block_id, file, cancel_flag)
     }
 }
 
