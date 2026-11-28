@@ -7,11 +7,12 @@ use anyhow::{Context, Result};
 use reqwest::Url;
 use serde::Serialize;
 use tycho_block_util::config::{apply_price_factor, compute_gas_price_factor};
+use tycho_collator::config_admission::validate_config_candidate;
 use tycho_crypto::ed25519;
 use tycho_types::boc::Boc;
 use tycho_types::models::{
-    Account, AccountState, BlockchainConfigParams, ConfigParam11, ExtInMsgInfo, MsgInfo,
-    OwnedMessage, SignatureContext, StdAddr, ValidatorSet,
+    Account, AccountState, BlockchainConfig, BlockchainConfigParams, ConfigParam11, ExtInMsgInfo,
+    MsgInfo, OwnedMessage, SignatureContext, StdAddr, ValidatorSet,
 };
 use tycho_types::num::Tokens;
 use tycho_types::prelude::*;
@@ -62,6 +63,67 @@ enum SubCmd {
     ListProposals(CmdListProposals),
     GenProposal(CmdGenProposal),
     GenProposalVote(CmdGenProposalVote),
+}
+
+#[derive(clap::Args)]
+struct AdmissionArgs {
+    /// Skip the node's configuration admission check (for emergency recovery).
+    #[clap(long)]
+    skip_admission_check: bool,
+}
+
+fn candidate_with_change(
+    stored: &BlockchainConfig,
+    param: i32,
+    value: Option<Cell>,
+) -> Result<BlockchainConfig> {
+    let index = u32::try_from(param).context("config parameter index must be nonnegative")?;
+    let mut candidate = stored.clone();
+    match value {
+        Some(value) => {
+            candidate.params.set_raw(index, value)?;
+        }
+        None => {
+            candidate.params.remove(index)?;
+        }
+    }
+    Ok(candidate)
+}
+
+fn check_change(
+    active: &BlockchainConfig,
+    stored: &BlockchainConfig,
+    param: i32,
+    value: Option<Cell>,
+    skip: bool,
+) -> Result<()> {
+    if skip {
+        eprintln!("warning: skipping node configuration admission check for param {param}");
+        return Ok(());
+    }
+    let candidate = candidate_with_change(stored, param, value)?;
+    if let Err(error) = validate_config_candidate(&candidate, Some(active), now_sec()) {
+        let prior = validate_config_candidate(stored, Some(active), now_sec());
+        if let Err(prior) = prior {
+            anyhow::bail!(
+                "config param {param} refused: stored configuration is already rejected by nodes ({prior:#}); \
+                 candidate remains rejected ({error:#})"
+            );
+        }
+        anyhow::bail!("config param {param} refused by node admission: {error:#}");
+    }
+    Ok(())
+}
+
+async fn load_config_pair(client: &JrpcClient) -> Result<(BlockchainConfig, BlockchainConfig)> {
+    let active = client.get_config().await?.config;
+    let (account, _) = client
+        .get_account(&StdAddr::new(-1, active.address))
+        .await
+        .context("failed to get config account state")?
+        .expect_existing()?;
+    let stored = ConfigContract(&account).make_blockchain_config()?;
+    Ok((active, stored))
 }
 
 /// Get blockchain config parameter
@@ -126,6 +188,9 @@ pub struct SetParamCmd {
     rpc: Url,
 
     #[clap(flatten)]
+    admission: AdmissionArgs,
+
+    #[clap(flatten)]
     sign: KeyArgs,
 }
 
@@ -147,6 +212,14 @@ impl SetParamCmd {
             params.as_dict().get(index)?.context("invalid param")?
         };
 
+        let (active, stored) = load_config_pair(&client).await?;
+        check_change(
+            &active,
+            &stored,
+            self.param,
+            Some(value.clone()),
+            self.admission.skip_admission_check,
+        )?;
         send_config_action(&client, Action::SubmitParam { index, value }, &self.sign).await
     }
 }
@@ -489,6 +562,9 @@ struct CmdGenProposalArgs {
     /// query ID. Default: current timestamp in milliseconds
     #[clap(long)]
     query_id: Option<u64>,
+
+    #[clap(flatten)]
+    admission: AdmissionArgs,
 }
 
 #[allow(clippy::enum_variant_names)]
@@ -619,6 +695,16 @@ impl CmdGenProposal {
 
         let config_account = get_config_account(&client).await?;
         let blockchain_config = ConfigContract(&config_account).make_blockchain_config()?;
+        if param >= 0 {
+            let active = client.get_config().await?.config;
+            check_change(
+                &active,
+                &blockchain_config,
+                param,
+                value.clone(),
+                args.admission.skip_admission_check,
+            )?;
+        }
 
         {
             let mandatory_params = blockchain_config.get_mandatory_params()?;
@@ -725,6 +811,9 @@ pub struct CmdGenProposalVote {
     #[clap(long)]
     query_id: Option<u64>,
 
+    #[clap(flatten)]
+    admission: AdmissionArgs,
+
     /// Proposal hash.
     hash: HashBytes,
 }
@@ -755,6 +844,17 @@ impl CmdGenProposalVote {
         let Some(proposal) = ConfigContract(&config_account).get_proposal(&self.hash)? else {
             anyhow::bail!("no active proposal found with hash {}", self.hash);
         };
+
+        if proposal.param_idx >= 0 {
+            let stored = ConfigContract(&config_account).make_blockchain_config()?;
+            check_change(
+                &blockchain_config,
+                &stored,
+                proposal.param_idx,
+                proposal.param_value.clone(),
+                self.admission.skip_admission_check,
+            )?;
+        }
 
         let validator_idx =
             proposal.resolve_validator_idx(&blockchain_config.params, &keypair.public_key)?;
@@ -980,3 +1080,48 @@ impl Action {
 }
 
 const DEFAULT_TTL: u32 = 40; // seconds
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn admitted_fixture() -> Result<BlockchainConfig> {
+        super::super::gen_zerostate::make_admitted_test_config()
+    }
+
+    #[test]
+    fn candidate_uses_stored_dictionary_and_applies_set_or_remove() -> Result<()> {
+        let stored = admitted_fixture()?;
+        let replacement = CellBuilder::build_from(123u32)?;
+        let set = candidate_with_change(&stored, 40, Some(replacement.clone()))?;
+        assert_eq!(set.params.get_raw_cell(40)?, Some(replacement.clone()));
+        assert_ne!(stored.params.get_raw_cell(40)?, Some(replacement.clone()));
+        let removed = candidate_with_change(&set, 40, None)?;
+        assert_eq!(removed.params.get_raw_cell(40)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn admission_refuses_invalid_change_and_allows_repair() -> Result<()> {
+        let active = admitted_fixture()?;
+        let bad = CellBuilder::new().build()?;
+        let error = check_change(&active, &active, 1, Some(bad.clone()), false).unwrap_err();
+        assert!(error.to_string().contains("config param 1"), "{error:#}");
+
+        let stored = candidate_with_change(&active, 1, Some(bad))?;
+        let error = check_change(
+            &active,
+            &stored,
+            14,
+            Some(CellBuilder::build_from(1u32)?),
+            false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("already rejected"), "{error:#}");
+
+        let original = active.params.get_raw_cell(1)?.context("missing param 1")?;
+        check_change(&active, &stored, 1, Some(original), false)?;
+        check_change(&active, &stored, 1, Some(CellBuilder::new().build()?), true)?;
+        Ok(())
+    }
+}

@@ -61,6 +61,7 @@ This document contains the help content for the `tycho` command-line program.
 * [`tycho tool bc list-proposals`↴](#tycho-tool-bc-list-proposals)
 * [`tycho tool bc gen-proposal`↴](#tycho-tool-bc-gen-proposal)
 * [`tycho tool bc gen-proposal set-param`↴](#tycho-tool-bc-gen-proposal-set-param)
+* [`tycho tool bc gen-proposal remove-param`↴](#tycho-tool-bc-gen-proposal-remove-param)
 * [`tycho tool bc gen-proposal set-master-key`↴](#tycho-tool-bc-gen-proposal-set-master-key)
 * [`tycho tool bc gen-proposal set-elector-code`↴](#tycho-tool-bc-gen-proposal-set-elector-code)
 * [`tycho tool bc gen-proposal set-config-code`↴](#tycho-tool-bc-gen-proposal-set-config-code)
@@ -910,6 +911,7 @@ Set blockchain config parameter
 
 * `--raw-value` — treat value as a raw base64-encoded BOC
 * `--rpc <RPC>` — RPC url
+* `--skip-admission-check` — Skip the node's configuration admission check (for emergency recovery)
 * `--ttl <TTL>` — message ttl
 
   Default value: `40`
@@ -1005,6 +1007,7 @@ Create proposal payload and compute the required amount
 ###### **Subcommands:**
 
 * `set-param` — Set blockchain config parameter
+* `remove-param` — Remove a non-mandatory blockchain config parameter
 * `set-master-key` — Set blockchain config key
 * `set-elector-code` — Set elector contract code
 * `set-config-code` — Set config contract code
@@ -1031,6 +1034,29 @@ Set blockchain config parameter
 * `--no-send-gas` — compute price without additional send gas
 * `--ttl <TTL>` — proposal TTL. Default: lower bound from the blockchain config
 * `--query-id <QUERY_ID>` — query ID. Default: current timestamp in milliseconds
+* `--skip-admission-check` — Skip the node's configuration admission check (for emergency recovery)
+
+
+
+## `tycho tool bc gen-proposal remove-param`
+
+Remove a non-mandatory blockchain config parameter
+
+**Usage:** `tycho tool bc gen-proposal remove-param [OPTIONS] --rpc <RPC> <PARAM>`
+
+###### **Arguments:**
+
+* `<PARAM>` — parameter index
+
+###### **Options:**
+
+* `--ignore-prev-value` — do not require the exact value to be removed
+* `--rpc <RPC>` — RPC url
+* `--allow-duplicate` — skip existing proposal check
+* `--no-send-gas` — compute price without additional send gas
+* `--ttl <TTL>` — proposal TTL. Default: lower bound from the blockchain config
+* `--query-id <QUERY_ID>` — query ID. Default: current timestamp in milliseconds
+* `--skip-admission-check` — Skip the node's configuration admission check (for emergency recovery)
 
 
 
@@ -1115,6 +1141,7 @@ Create proposal voting payload
 * `--key <KEY>` — secret key (reads from stdin if only flag is provided)
 * `-r`, `--raw-key` — expect a raw key input (32 bytes)
 * `--query-id <QUERY_ID>` — query ID. Default: current timestamp in milliseconds
+* `--skip-admission-check` — Skip the node's configuration admission check (for emergency recovery)
 
 
 

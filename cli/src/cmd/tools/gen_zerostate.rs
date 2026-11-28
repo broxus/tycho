@@ -873,6 +873,24 @@ fn make_default_params() -> Result<BlockchainConfigParams> {
     Ok(params)
 }
 
+#[cfg(test)]
+pub(crate) fn make_admitted_test_config() -> Result<BlockchainConfig> {
+    const NOW: u32 = 1_700_000_000;
+    let mut genesis = ZerostateConfig {
+        global_id: -239,
+        ..Default::default()
+    };
+    genesis.config_public_key =
+        Some(ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([0x42; 32])).public_key);
+    genesis.validators = (1..=13)
+        .map(|n| ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([n; 32])))
+        .collect();
+    genesis.prepare_config_params(NOW)?;
+    genesis.add_required_accounts()?;
+    let state = genesis.build_masterchain_state(NOW)?;
+    Ok(state.load_custom()?.context("missing config")?.config)
+}
+
 fn update_config_account(accounts: &mut ShardAccounts, config: &BlockchainConfig) -> Result<()> {
     let Some(config_root) = config.params.as_dict().root().clone() else {
         anyhow::bail!("cannot set empty config account");
