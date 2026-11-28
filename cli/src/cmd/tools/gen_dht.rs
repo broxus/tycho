@@ -31,7 +31,10 @@ impl Cmd {
     pub fn run(self) -> Result<()> {
         // Read key
         let key = match self.key {
-            Some(key) => key.into_bytes(),
+            Some(key) => {
+                crate::util::warn_secret_in_argv();
+                key.into_bytes()
+            }
             None => {
                 let mut key = Vec::new();
                 std::io::stdin().read_to_end(&mut key)?;

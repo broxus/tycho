@@ -93,7 +93,6 @@ where
         self.inner.last()
     }
 
-    #[cfg(test)]
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.inner.iter().rev()
     }

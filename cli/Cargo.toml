@@ -4,6 +4,7 @@ description = "Node CLI."
 include = [
     "src/**/*.rs",
     "res/**/*.boc",
+    "res/**/*.json",
     "./LICENSE-*",
     "./README.md",
     "build.rs",
@@ -73,7 +74,10 @@ tycho-util = { workspace = true, features = ["cli"] }
 tycho-wu-tuner = { workspace = true }
 
 [dev-dependencies]
+sha2 = { workspace = true }
 tycho-collator = { workspace = true, features = ["test"] }
+tycho-executor = { workspace = true }
+tycho-util = { workspace = true, features = ["test"] }
 
 [build-dependencies]
 anyhow = { workspace = true }

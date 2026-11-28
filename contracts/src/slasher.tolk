@@ -91,11 +91,11 @@ fun onRunTickTock(_isTock: bool) {
         val (validatorIdx, cs, found) = vset.list.uDictGetNext(16, iterNext);
         if (found) {
             iterNext = validatorIdx!;
-            val state = ValidatorState {
-                pubkey: ValidatorDescr.readPubkeyOnly(cs!),
-                minSeqno: 0,
-            };
-            sentBatches.uDictSetBuilder(16, validatorIdx!, state.toBuilder());
+            val pubkey = ValidatorDescr.readPubkeyOnly(cs!);
+            if (pubkey != 0) {
+                val state = ValidatorState { pubkey, minSeqno: 0 };
+                sentBatches.uDictSetBuilder(16, validatorIdx!, state.toBuilder());
+            }
         }
     } while (found && validatorIdx! < lastValidatorIdx);
 
@@ -151,14 +151,32 @@ fun handleBlocksBatchMessage(
     val (validatorCs, validatorFound) = data.sentBatches.uDictGet(16, validatorIdx);
     assert(validatorFound, ERROR_VALIDATOR_NOT_FOUND);
     var validatorState = ValidatorState.fromSlice(validatorCs!);
+    assert(validatorState.pubkey != 0, ERROR_INVALID_SIGNATURE);
     assert(isSignatureValid(toSign.hash(), signature, validatorState.pubkey), ERROR_INVALID_SIGNATURE);
 
     val batchSize = loadSlasherParams().blocksBatchSize;
     val mcSeqno = blockchain.prevMcSeqno() + 1;
+    val startSeqno = batch.beginParse().preloadUint(32);
+    assert(
+        startSeqno >= validatorState.minSeqno
+            && startSeqno + batchSize <= mcSeqno
+            && startSeqno + batchSize * 2 >= mcSeqno,
+        ERROR_INVALID_BLOCKS_BATCH
+    );
+
+    // Charge the full dictionary walk to an accepted transaction and consume
+    // this validator's sequence window even if the history is malformed.
+    val previousMinSeqno = validatorState.minSeqno;
+    validatorState.minSeqno = startSeqno + batchSize;
+    data.sentBatches.uDictSetBuilder(16, validatorIdx, validatorState.toBuilder());
+    data.save();
+    acceptExternalMessage();
+    commitContractDataAndActions();
+
     val nextSeqno = validateBlocksBatch(
         batch.beginParse(),
         {
-            minSeqno: validatorState.minSeqno,
+            minSeqno: previousMinSeqno,
             batchSize,
             validatorCount: data.validatorCount,
             mcSeqno,
@@ -166,11 +184,7 @@ fun handleBlocksBatchMessage(
     );
     assert(nextSeqno != null, ERROR_INVALID_BLOCKS_BATCH);
 
-    validatorState.minSeqno = nextSeqno;
-    data.sentBatches.uDictSetBuilder(16, validatorIdx, validatorState.toBuilder());
-    data.save();
-
-    acceptExternalMessage();
+    assert(nextSeqno == validatorState.minSeqno, ERROR_INVALID_BLOCKS_BATCH);
 }
 
 struct ValidateBlocksBatchParams {

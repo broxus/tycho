@@ -277,15 +277,17 @@ impl<V: InternalMessageValue> MessageQueueAdapter<V> for MessageQueueAdapterStdI
             "clear_uncommitted_state started"
         );
 
-        // TODO: get partitions from queue state
-        let partitions = FastHashSet::from_iter([QueuePartitionIdx(0), QueuePartitionIdx(1)]);
+        // Partitions 0 and 1 must still be processed when the queue is empty.
+        // Queue cleanup also discovers and clears every stored partition.
+        let required_partitions =
+            FastHashSet::from_iter([QueuePartitionIdx(0), QueuePartitionIdx(1)]);
 
         self.queue
-            .clear_uncommitted_state(&partitions, top_shards)?;
+            .clear_uncommitted_state(&required_partitions, top_shards)?;
 
         let elapsed = start_time.elapsed();
         tracing::info!(target: tracing_targets::MQ_ADAPTER,
-            ?partitions,
+            ?required_partitions,
             elapsed = %humantime::format_duration(elapsed),
             "clear_uncommitted_state completed"
         );

@@ -88,6 +88,10 @@ fun onInternalMessage(in: InMessage) {
     }
 }
 
+fun onBouncedMessage(in: InMessageBounced) {
+    processBouncedVsetUpdate<NoData>(in.senderAddress, in.bouncedBody);
+}
+
 //
 // === Code upgrade handler ===
 //

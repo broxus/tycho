@@ -23,7 +23,10 @@ impl Cmd {
         let secret = match self.key {
             Some(flag) => {
                 let key = match flag {
-                    Some(key) => key.into_bytes(),
+                    Some(key) => {
+                        crate::util::warn_secret_in_argv();
+                        key.into_bytes()
+                    }
                     None => {
                         let mut key = Vec::new();
                         std::io::stdin().read_to_end(&mut key)?;

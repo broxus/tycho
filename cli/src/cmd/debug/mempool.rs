@@ -104,6 +104,7 @@ impl TryFrom<&KeyVariant> for NodeKeys {
             variant.keys.is_some()
         );
         if let Some(secret) = &variant.key {
+            crate::util::warn_secret_in_argv();
             Ok(NodeKeys {
                 secret: <HashBytes as std::str::FromStr>::from_str(secret)
                     .context("failed to parse node secret key")?,

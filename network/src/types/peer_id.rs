@@ -30,7 +30,7 @@ impl PeerId {
     }
 
     pub fn as_public_key(&self) -> Option<ed25519::PublicKey> {
-        ed25519::PublicKey::from_bytes(self.0)
+        ed25519::PublicKey::from_bytes_strict(self.0)
     }
 }
 
@@ -208,5 +208,16 @@ mod tests {
         let to_json = serde_json::to_string(&from_json).unwrap();
         let from_json: PeerId = serde_json::from_str(&to_json).unwrap();
         assert_eq!(from_json, from_str);
+    }
+
+    #[test]
+    fn weak_peer_ids_are_not_public_keys() {
+        let mut identity = PeerId([0; 32]);
+        identity.0[0] = 1;
+        assert!(identity.as_public_key().is_none());
+        assert!(PeerId([0; 32]).as_public_key().is_none());
+
+        let strong = ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
+        assert!(PeerId::from(strong).as_public_key().is_some());
     }
 }

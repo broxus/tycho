@@ -38,6 +38,9 @@ pub(crate) fn parse_archive(data: &[u8]) -> Result<Archive> {
     decoder
         .write(data, &mut decompressed)
         .context("Failed to decompress archive data")?;
+    decoder
+        .finish()
+        .context("Archive zstd frame is incomplete")?;
 
     Archive::new(decompressed).context("Failed to parse archive contents")
 }

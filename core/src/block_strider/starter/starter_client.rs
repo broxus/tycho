@@ -3,6 +3,7 @@ use std::fs::File;
 use anyhow::Result;
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
+use tycho_network::PeerId;
 use tycho_types::models::BlockId;
 
 #[cfg(feature = "s3")]
@@ -19,6 +20,15 @@ pub(crate) trait StarterClient: Send + Sync + 'static {
         kind: PersistentStateKind,
     ) -> Result<FoundState<'a>>;
 
+    async fn find_persistent_state_avoiding<'a>(
+        &'a self,
+        block_id: &'a BlockId,
+        kind: PersistentStateKind,
+        _avoid_peer: Option<PeerId>,
+    ) -> Result<FoundState<'a>> {
+        self.find_persistent_state(block_id, kind).await
+    }
+
     async fn get_block_full(&self, mc_seqno: u32, block_id: &BlockId)
     -> Result<FoundBlockDataFull>;
 }
@@ -30,7 +40,19 @@ impl StarterClient for BlockchainRpcClient {
         block_id: &'a BlockId,
         kind: PersistentStateKind,
     ) -> Result<FoundState<'a>> {
-        let pending_state = self.find_persistent_state(block_id, kind).await?;
+        <Self as StarterClient>::find_persistent_state_avoiding(self, block_id, kind, None).await
+    }
+
+    async fn find_persistent_state_avoiding<'a>(
+        &'a self,
+        block_id: &'a BlockId,
+        kind: PersistentStateKind,
+        avoid_peer: Option<PeerId>,
+    ) -> Result<FoundState<'a>> {
+        let pending_state =
+            BlockchainRpcClient::find_persistent_state_avoiding(self, block_id, kind, avoid_peer)
+                .await?;
+        let source = Some(pending_state.neighbour.clone());
 
         let split_depth = pending_state.split_depth;
         let parts = pending_state
@@ -43,6 +65,7 @@ impl StarterClient for BlockchainRpcClient {
         let pending_state_for_part = pending_state.clone();
 
         Ok(FoundState {
+            source,
             split_depth,
             parts,
             download: Box::new(move |output| {
@@ -90,6 +113,7 @@ pub struct FoundBlockDataFull {
 }
 
 pub struct FoundState<'a> {
+    pub source: Option<crate::overlay_client::Neighbour>,
     pub split_depth: u8,
     pub parts: Vec<FoundStatePart>,
     pub download: Box<DownloadFn<'a>>,
@@ -101,9 +125,84 @@ pub struct FoundStatePart {
     pub prefix: u64,
 }
 
-type DownloadFn<'a> = dyn FnOnce(File) -> BoxFuture<'a, Result<File>> + Send + 'a;
-type DownloadPartFn<'a> =
-    dyn Fn(FoundStatePart, File) -> BoxFuture<'a, Result<File>> + Send + Sync + 'a;
+#[derive(Clone)]
+pub(crate) struct PersistentStateDownloadBudget {
+    inner: std::sync::Arc<PersistentStateDownloadBudgetInner>,
+}
+
+struct PersistentStateDownloadBudgetInner {
+    limit: u64,
+    used: std::sync::Mutex<u64>,
+}
+
+impl PersistentStateDownloadBudget {
+    pub fn new(limit: u64, used: u64) -> Result<Self> {
+        anyhow::ensure!(
+            used <= limit,
+            "persistent state bundle exceeds decompressed size limit: {used} > {limit}"
+        );
+        Ok(Self {
+            inner: std::sync::Arc::new(PersistentStateDownloadBudgetInner {
+                limit,
+                used: std::sync::Mutex::new(used),
+            }),
+        })
+    }
+
+    pub fn wrap(&self, file: File) -> PersistentStateOutput {
+        PersistentStateOutput {
+            file,
+            budget: self.clone(),
+        }
+    }
+
+    pub fn used(&self) -> u64 {
+        *self.inner.used.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+pub(crate) struct PersistentStateOutput {
+    file: File,
+    budget: PersistentStateDownloadBudget,
+}
+
+impl PersistentStateOutput {
+    pub fn into_inner(self) -> File {
+        self.file
+    }
+}
+
+impl std::io::Write for PersistentStateOutput {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let amount = buf.len() as u64;
+        let used = &self.budget.inner.used;
+        let mut used = used.lock().unwrap_or_else(|e| e.into_inner());
+        let next = used.checked_add(amount).ok_or_else(|| {
+            std::io::Error::other("persistent state bundle decompressed size overflow")
+        })?;
+        if next > self.budget.inner.limit {
+            return Err(std::io::Error::other(format!(
+                "persistent state bundle exceeds decompressed size limit: {next} > {}",
+                self.budget.inner.limit
+            )));
+        }
+
+        let written = std::io::Write::write(&mut self.file, buf)?;
+        *used += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(&mut self.file)
+    }
+}
+
+type DownloadFn<'a> =
+    dyn FnOnce(PersistentStateOutput) -> BoxFuture<'a, Result<PersistentStateOutput>> + Send + 'a;
+type DownloadPartFn<'a> = dyn Fn(FoundStatePart, PersistentStateOutput) -> BoxFuture<'a, Result<PersistentStateOutput>>
+    + Send
+    + Sync
+    + 'a;
 type PunishFn = dyn FnOnce(PunishReason) + Send + 'static;
 
 #[cfg(feature = "s3")]
@@ -154,6 +253,7 @@ mod s3 {
             let info_for_part = info.clone();
 
             Ok(FoundState {
+                source: None,
                 split_depth: info.split_depth,
                 parts: info
                     .parts
@@ -289,6 +389,19 @@ mod s3 {
             self.hybrid_call(
                 |primary| primary.find_persistent_state(block_id, kind),
                 |secondary| secondary.find_persistent_state(block_id, kind),
+            )
+            .await
+        }
+
+        async fn find_persistent_state_avoiding<'a>(
+            &'a self,
+            block_id: &'a BlockId,
+            kind: PersistentStateKind,
+            avoid_peer: Option<PeerId>,
+        ) -> Result<FoundState<'a>> {
+            self.hybrid_call(
+                |primary| primary.find_persistent_state_avoiding(block_id, kind, avoid_peer),
+                |secondary| secondary.find_persistent_state_avoiding(block_id, kind, avoid_peer),
             )
             .await
         }
@@ -491,8 +604,15 @@ mod s3 {
             );
 
             // download the main state file
-            let main_file =
-                (found.download)(storage.context().temp_files().unnamed_file().open()?).await?;
+            let budget = PersistentStateDownloadBudget::new(
+                (main.len() + parts.iter().map(|part| part.len()).sum::<usize>()) as u64,
+                0,
+            )?;
+            let main_file = (found.download)(
+                budget.wrap(storage.context().temp_files().unnamed_file().open()?),
+            )
+            .await?
+            .into_inner();
             let main_file = MappedFile::from_existing_file(main_file)?;
             assert_eq!(main_file.as_slice(), main);
 
@@ -500,13 +620,99 @@ mod s3 {
             let download_part = found.download_part.take().expect("split part downloader");
             let part_file = download_part(
                 found.parts[0].clone(),
-                storage.context().temp_files().unnamed_file().open()?,
+                budget.wrap(storage.context().temp_files().unnamed_file().open()?),
             )
-            .await?;
+            .await?
+            .into_inner();
             let part_file = MappedFile::from_existing_file(part_file)?;
             assert_eq!(part_file.as_slice(), parts[0]);
 
+            let part_file = download_part(
+                found.parts[1].clone(),
+                budget.wrap(storage.context().temp_files().unnamed_file().open()?),
+            )
+            .await?
+            .into_inner();
+            let part_file = MappedFile::from_existing_file(part_file)?;
+            assert_eq!(part_file.as_slice(), parts[1]);
+            assert_eq!(
+                budget.used(),
+                (main.len() + parts.iter().map(|part| part.len()).sum::<usize>()) as u64
+            );
+
+            // A second session proves that the transport cannot reset the aggregate output budget
+            // between the root and parts.
+            let mut found = starter_client
+                .find_persistent_state(&block_id, PersistentStateKind::Shard)
+                .await?;
+            let budget =
+                PersistentStateDownloadBudget::new((main.len() + parts[0].len()) as u64, 0)?;
+            _ = (found.download)(
+                budget.wrap(storage.context().temp_files().unnamed_file().open()?),
+            )
+            .await?;
+            let download_part = found.download_part.take().expect("split part downloader");
+            _ = download_part(
+                found.parts[0].clone(),
+                budget.wrap(storage.context().temp_files().unnamed_file().open()?),
+            )
+            .await?;
+            assert!(
+                download_part(
+                    found.parts[1].clone(),
+                    budget.wrap(storage.context().temp_files().unnamed_file().open()?),
+                )
+                .await
+                .is_err(),
+                "split state exceeded the shared decompressed bundle budget"
+            );
+            assert_eq!(budget.used(), (main.len() + parts[0].len()) as u64);
+
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use std::io::Write;
+
+    use super::PersistentStateDownloadBudget;
+
+    #[test]
+    fn persistent_state_budget_counts_existing_and_new_output() -> anyhow::Result<()> {
+        let budget = PersistentStateDownloadBudget::new(5, 2)?;
+        let mut first = budget.wrap(tempfile::tempfile()?);
+        first.write_all(b"abc")?;
+        first.flush()?;
+        assert_eq!(budget.used(), 5);
+
+        let mut rejected = budget.wrap(tempfile::tempfile()?);
+        assert!(rejected.write_all(b"x").is_err());
+        assert_eq!(rejected.into_inner().metadata()?.len(), 0);
+        assert_eq!(budget.used(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_state_budget_enforces_shared_limit() -> anyhow::Result<()> {
+        let budget = PersistentStateDownloadBudget::new(6, 0)?;
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let budget = budget.clone();
+            workers.push(std::thread::spawn(move || {
+                let mut output = budget.wrap(tempfile::tempfile().unwrap());
+                output.write_all(b"four").is_ok()
+            }));
+        }
+
+        let successes = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .filter(|success| *success)
+            .count();
+        assert_eq!(successes, 1);
+        assert_eq!(budget.used(), 4);
+        Ok(())
     }
 }

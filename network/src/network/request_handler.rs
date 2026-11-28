@@ -6,7 +6,7 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use quinn::ConnectionError;
 use tokio::task::JoinHandle;
-use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
+use tokio_util::codec::{FramedWrite, LengthDelimitedCodec};
 use tycho_util::metrics::HistogramGuard;
 
 use crate::network::config::NetworkConfig;
@@ -252,7 +252,9 @@ impl Drop for RequestTracker<'_> {
 struct UniStreamRequestHandler {
     meta: Arc<InboundRequestMeta>,
     service: BoxCloneService<ServiceRequest, Response>,
-    recv_stream: FramedRead<RecvStream, LengthDelimitedCodec>,
+    recv_stream: RecvStream,
+    max_frame_size: usize,
+    request_timeout: std::time::Duration,
 }
 
 impl UniStreamRequestHandler {
@@ -265,7 +267,9 @@ impl UniStreamRequestHandler {
         Self {
             meta,
             service,
-            recv_stream: FramedRead::new(recv_stream, make_codec(config)),
+            recv_stream,
+            max_frame_size: config.max_frame_size.0 as usize,
+            request_timeout: config.inbound_request_timeout,
         }
     }
 
@@ -278,7 +282,11 @@ impl UniStreamRequestHandler {
     }
 
     async fn do_handle(mut self) -> Result<()> {
-        let req = recv_request(&mut self.recv_stream).await?;
+        let req = tokio::time::timeout(
+            self.request_timeout,
+            recv_request(&mut self.recv_stream, self.max_frame_size),
+        )
+        .await??;
         self.service
             .on_message(ServiceRequest {
                 metadata: self.meta,
@@ -293,7 +301,9 @@ struct BiStreamRequestHandler {
     meta: Arc<InboundRequestMeta>,
     service: BoxCloneService<ServiceRequest, Response>,
     send_stream: FramedWrite<SendStream, LengthDelimitedCodec>,
-    recv_stream: FramedRead<RecvStream, LengthDelimitedCodec>,
+    recv_stream: RecvStream,
+    max_frame_size: usize,
+    request_timeout: std::time::Duration,
 }
 
 impl BiStreamRequestHandler {
@@ -308,7 +318,9 @@ impl BiStreamRequestHandler {
             meta,
             service,
             send_stream: FramedWrite::new(send_stream, make_codec(config)),
-            recv_stream: FramedRead::new(recv_stream, make_codec(config)),
+            recv_stream,
+            max_frame_size: config.max_frame_size.0 as usize,
+            request_timeout: config.inbound_request_timeout,
         }
     }
 
@@ -321,7 +333,11 @@ impl BiStreamRequestHandler {
     }
 
     async fn do_handle(mut self) -> Result<()> {
-        let req = recv_request(&mut self.recv_stream).await?;
+        let req = tokio::time::timeout(
+            self.request_timeout,
+            recv_request(&mut self.recv_stream, self.max_frame_size),
+        )
+        .await??;
         let handler = self.service.on_query(ServiceRequest {
             metadata: self.meta,
             body: req.body,
@@ -333,7 +349,7 @@ impl BiStreamRequestHandler {
                 if let Some(res) = res {
                     send_response(&mut self.send_stream, res).await?;
                 }
-                self.send_stream.get_mut().finish().expect("must not be closed twise");
+                self.send_stream.get_mut().finish()?;
                 _ = self.send_stream.get_mut().stopped().await;
                 Ok(())
             },

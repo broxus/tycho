@@ -22,6 +22,9 @@ const VOTE_ALREADY_EXISTS = -2
 const VOTE_ACCEPTED = 2
 const VOTE_ACCEPTED_EXECUTE_NORMAL = 6
 const VOTE_ACCEPTED_EXECUTE_CRITICAL = 7
+const SIGNED_PROPOSAL_VOTE_TAG = 0x566f7445
+const PARAM_IDX_MC_GAS_PRICES = 20
+const MIN_MASTER_SPECIAL_GAS_LIMIT = 1000000
 
 /// Special param id to change public key.
 /// NOTE: Only works if changing via proposal.
@@ -32,6 +35,13 @@ const PARAM_IDX_CONFIG_CODE = -1000
 /// Special param id to change elector code.
 /// NOTE: Only works if changing via proposal.
 const PARAM_IDX_ELECTOR_CODE = -1001
+
+fun isSpecialCriticalParam(paramIdx: int32): bool {
+    return paramIdx == PARAM_IDX_OWN_PUBKEY
+        || paramIdx == PARAM_IDX_CONFIG_CODE
+        || paramIdx == PARAM_IDX_ELECTOR_CODE
+        || paramIdx == PARAM_IDX_VOTE_CONFIG;
+}
 
 const PROPOSALS_KEY_LEN = 256
 const VOTES_KEY_LEN = 16
@@ -72,6 +82,8 @@ fun Storage.save(self) {
 struct (0xce) ConfigProposal {
     /// Unix timestamp when the proposal expires.
     expireAt: uint32
+    /// Logical time of creation, unique for each proposal instance.
+    instanceId: uint64
     /// Info about the updated config parameter.
     content: Cell<ConfigProposalContent>
     /// Whether updated parameter was considered critical at the
@@ -115,6 +127,7 @@ fun ConfigProposal.startNextRound(mutate self, vsetId: uint256, vsetTotalWeight:
     }
     self.roundsRemaining -= 1;
     self.losses = losses;
+    self.voters = null;
     self.weightRemaining = mulDivFloor(vsetTotalWeight, 3, 4);
     self.vsetId = vsetId;
     return true;
@@ -188,8 +201,7 @@ fun onRunTickTock(_isTock: bool) {
 //
 // === External message logic ===
 //
-/// Handles proposal votes sent as external messages.
-/// Can also execute actions directly if "dictator" pubkey is set.
+/// Executes actions directly if the master public key is set.
 fun onExternalMessage(body: slice) {
     val signature = body.loadBits(512);
     var cs = body;
@@ -209,40 +221,20 @@ fun onExternalMessage(body: slice) {
     // Basic replay protection.
     assert(data.seqno == seqno, 33);
 
-    if (op == CONFIG_OP_VOTE_FOR_PROPOSAL) {
-        // Validators from the current vset can vote for proposals
-        // via external messages signed by their keys.
-        val validatorIdx = cs.loadUint(16);
-        val proposalHash = cs.loadUint(256);
-        cs.assertEnd();
+    // Votes use the internal relay path. External votes shared the master
+    // seqno and let validators consume it with free accepted transactions.
+    assert(op != CONFIG_OP_VOTE_FOR_PROPOSAL, 32);
+    assert(data.publicKey != 0, 34);
+    assert(isSignatureValid(body.hash(), signature, data.publicKey), 34);
+    acceptExternalMessage();
 
-        // Get validator pubkey by index and use it to check message signature.
-        var validatorCs = CurrentVset.getValidatorDescription(validatorIdx);
-        val validator = ValidatorDescr.readFromSlice(mutate validatorCs!);
-        assert(isSliceSignatureValid(body, signature, validator.pubkey), 34);
-        acceptExternalMessage();
+    // Ensure that replay protection is applied and committed first.
+    data.seqno = increaseSeqno(data.seqno);
+    data.save();
+    commitContractDataAndActions();
 
-        // Ensure that replay protection is applied and commited first.
-        data.seqno = increaseSeqno(data.seqno);
-        data.save();
-        commitContractDataAndActions();
-
-        // Continue to execute proposed action.
-        proceedRegisterVote(mutate data, proposalHash, validatorIdx, validator.weight);
-    } else {
-        // Otherwise it is a "dictator" external message and we use the stored pubkey.
-        assert(isSignatureValid(body.hash(), signature, data.publicKey), 34);
-        acceptExternalMessage();
-
-        // Ensure that replay protection is applied and commited first.
-        data.seqno = increaseSeqno(data.seqno);
-        data.save();
-        commitContractDataAndActions();
-
-        // Continue to execute action.
-        executeAction(mutate data, op, cs);
-        data.save();
-    }
+    executeAction(mutate data, op, cs);
+    data.save();
 }
 
 //
@@ -319,7 +311,7 @@ get fun list_proposals() {
         if (found) {
             iterNext = proposalHash!;
             val proposal = proposalToTuple(proposal!);
-            listPrepend([proposalHash!, proposal], list);
+            list = listPrepend([proposalHash!, proposal], list);
         }
     } while (found);
     return list;
@@ -520,6 +512,25 @@ fun CheckedProposal.prepare(
 ) {
     val content = rawContent.load();
 
+    if (content.paramIdx == 0) {
+        if (content.paramValue == null || !isValidConfigAddressValue(content.paramValue!)) {
+            return CheckedProposal { paramIdx: null, paramValue: null };
+        }
+    }
+    if (content.paramIdx == PARAM_IDX_VOTE_CONFIG) {
+        if (content.paramValue == null || !isValidVotingSetup(content.paramValue!)) {
+            return CheckedProposal { paramIdx: null, paramValue: null };
+        }
+    }
+    if (content.paramIdx == PARAM_IDX_MC_GAS_PRICES) {
+        if (content.paramValue == null || !isSafeMasterchainGasPrices(content.paramValue!)) {
+            return CheckedProposal { paramIdx: null, paramValue: null };
+        }
+    }
+    if (content.paramIdx == PARAM_IDX_OWN_PUBKEY && !isValidMasterPublicKey(content.paramValue)) {
+        return CheckedProposal { paramIdx: null, paramValue: null };
+    }
+
     // Check current value hash if the proposal expects a specific value to be changed.
     val currentValue = configDict.iDictGetRefOrNull(PARAM_KEY_LEN, content.paramIdx);
     val currentHash = (currentValue == null) ? 0 as uint256 : currentValue!.hash();
@@ -539,7 +550,7 @@ fun CheckedProposal.prepare(
     // Check that the vote to change the critical parameter was appropriate.
     val (criticalParams, _) = configDict.iDictGetRef(PARAM_KEY_LEN, PARAM_IDX_CRITICAL_PARAMS);
     val (_, foundCritical) = criticalParams.iDictGet(PARAM_KEY_LEN, content.paramIdx);
-    if (foundCritical && !isCritical) {
+    if ((foundCritical || isSpecialCriticalParam(content.paramIdx)) && !isCritical) {
         // Trying to update a critical parameter after a non-critical voting.
         return CheckedProposal { paramIdx: null, paramValue: null };
     }
@@ -591,8 +602,10 @@ fun executeAction(mutate data: Storage, op: int, body: slice) {
     match (op) {
         // Update dictator pubkey.
         CONFIG_OP_SET_OWN_PUBKEY => {
-            data.publicKey = body.loadUint(256);
+            val newPubkey = body.loadUint(256);
             body.assertEnd();
+            assert(!isSmallOrderEd25519Key(newPubkey), 42);
+            data.publicKey = newPubkey;
         }
         // Change config code.
         CONFIG_OP_SET_CONFIG_CODE => {
@@ -613,12 +626,56 @@ fun executeAction(mutate data: Storage, op: int, body: slice) {
             // TODO: Make this ref optional to allow removing config params.
             val value = body.loadRef();
             body.assertEnd();
+            assert(index != 0 || isValidConfigAddressValue(value), 42);
+            assert(index != PARAM_IDX_VOTE_CONFIG || isValidVotingSetup(value), 42);
+            assert(index != PARAM_IDX_MC_GAS_PRICES || isSafeMasterchainGasPrices(value), 42);
             (data.configRoot as dict).iDictSetRef(32, index, value);
         }
         else => {
             assert(op == 0, 32);
         }
     }
+}
+
+/// Param 0 must identify this config contract in the masterchain.
+fun isValidConfigAddressValue(value: cell): bool {
+    val (workchain, addrHash) = contract.getAddress().getWorkchainAndHash();
+    val cs = value.beginParse();
+    val (bits, refs) = cs.remainingBitsAndRefsCount();
+    return workchain == MASTERCHAIN && bits == 256 && refs == 0 && cs.preloadUint(256) == addrHash;
+}
+
+fun isValidMasterPublicKey(value: cell?): bool {
+    if (value == null) {
+        return true; // A critical vote may remove the master key.
+    }
+    val cs = value!.beginParse();
+    val (bits, refs) = cs.remainingBitsAndRefsCount();
+    return bits == 256 && refs == 0 && !isSmallOrderEd25519Key(cs.preloadUint(256));
+}
+
+/// Preserve enough gas for a master action even if governance changes p20.
+fun isSafeMasterchainGasPrices(value: cell): bool {
+    var cs = value.beginParse();
+    val (bits, refs) = cs.remainingBitsAndRefsCount();
+    if (refs != 0 || (bits != 592 && bits != 456)) {
+        return false;
+    }
+    var tag = cs.loadUint(8);
+    if (tag == 0xd1) {
+        if (bits != 592) {
+            return false;
+        }
+        cs.skipBits(128);
+        tag = cs.loadUint(8);
+    } else if (bits != 456) {
+        return false;
+    }
+    if (tag != 0xde) {
+        return false;
+    }
+    cs.skipBits(128);
+    return cs.loadUint(64) >= MIN_MASTER_SPECIAL_GAS_LIMIT;
 }
 
 /// Sends a message with a new code to the current elector contract.
@@ -660,9 +717,12 @@ fun processSetNextVset(sender: uint256, queryId: int, body: slice) {
 fun checkValidatorSet(vset: cell): bool {
     //NOTE: we dont use lazy here to check whether vset contains unexpected data
     val parsed = ValidatorSet.fromCell(vset);
-    assert(parsed.main > 0, 9);
-    assert(parsed.total >= parsed.main, 9);
-    return parsed.utimeSince > blockchain.now() && parsed.utimeUntil > parsed.utimeSince;
+    val subsetSize = min(parsed.total, parsed.main);
+    return parsed.total >= parsed.main
+        && subsetSize >= 3
+        && subsetSize <= 253
+        && parsed.utimeSince > blockchain.now()
+        && parsed.utimeUntil > parsed.utimeSince;
 }
 
 /// Handles a proposal creation query.
@@ -678,7 +738,7 @@ fun processCreateProposal(sender: address, queryId: int, body: slice, msgValue: 
 
     var mode = 0;
     var answerTag = 0;
-    if (price > 0) {
+    if (price >= 0) {
         // Proposal was created, reserve funds to store it for its lifetime.
         reserveToncoinsOnBalance(price, RESERVE_MODE_INCREASE_BY_ORIGINAL_BALANCE);
         mode = SEND_MODE_CARRY_ALL_BALANCE;
@@ -695,7 +755,7 @@ fun processCreateProposal(sender: address, queryId: int, body: slice, msgValue: 
         dest: sender,
         body: (answerTag as uint32, queryId as uint64),
     });
-    message.send(SEND_MODE_CARRY_ALL_REMAINING_MESSAGE_VALUE);
+    message.send(mode);
 }
 
 /// Proposal creation logic.
@@ -725,6 +785,19 @@ fun registerVotingProposal(ttl: int, rawContent: cell, isCritical: bool, msgValu
         // Check value depth if it is present.
         errorCode = ANSWER_TAG_PROPOSAL_TOO_DEEP_VALUE;
     }
+    if (content.paramIdx == PARAM_IDX_VOTE_CONFIG
+        && content.paramValue != null
+        && !isValidVotingSetup(content.paramValue!)) {
+        errorCode = ANSWER_TAG_PROPOSAL_INVALID_VALUE;
+    }
+    if (content.paramIdx == PARAM_IDX_MC_GAS_PRICES
+        && (content.paramValue == null || !isSafeMasterchainGasPrices(content.paramValue!))) {
+        errorCode = ANSWER_TAG_PROPOSAL_INVALID_VALUE;
+    }
+    if (content.paramIdx == PARAM_IDX_OWN_PUBKEY
+        && !isValidMasterPublicKey(content.paramValue)) {
+        errorCode = ANSWER_TAG_PROPOSAL_INVALID_VALUE;
+    }
 
     // Check that `prevParamValueHash` (if set) is correct at the time of proposal creation.
     if (content.prevParamValueHash != null) {
@@ -736,11 +809,10 @@ fun registerVotingProposal(ttl: int, rawContent: cell, isCritical: bool, msgValu
     }
 
     // Check that `isCritical` flag is set for critical params.
-    // FIXME: Why don't we just read it from the config?
     if (!isCritical) {
         val criticalParams = blockchain.configParam(PARAM_IDX_CRITICAL_PARAMS);
         val (_, found) = criticalParams.iDictGet(PARAM_KEY_LEN, content.paramIdx);
-        if (found) {
+        if (found || isSpecialCriticalParam(content.paramIdx)) {
             errorCode = ANSWER_TAG_PROPOSAL_EXPECTED_CRITICAL;
         }
     }
@@ -761,7 +833,13 @@ fun registerVotingProposal(ttl: int, rawContent: cell, isCritical: bool, msgValu
 
     // Compute storage price upfront.
     // FIXME: For some reason the original impl computes a non-unique amount of cells
-    val (_, bits, refs) = content.paramValue!.calculateSizeStrict(1024);
+    var bits = 0;
+    var refs = 0;
+    if (content.paramValue != null) {
+        val (_, valueBits, valueRefs) = content.paramValue!.calculateSizeStrict(1024);
+        bits = valueBits;
+        refs = valueRefs;
+    }
     val pps = config.bitPrice * (bits + 1024) + config.cellPrice * (refs + 2);
     var price = pps * ttl;
 
@@ -805,6 +883,7 @@ fun registerVotingProposal(ttl: int, rawContent: cell, isCritical: bool, msgValu
         // Create new proposal.
         val content = ConfigProposal {
             expireAt,
+            instanceId: blockchain.logicalTime(),
             content: rawContent as Cell<ConfigProposalContent>,
             isCritical,
             voters: null,
@@ -830,16 +909,31 @@ fun registerVotingProposal(ttl: int, rawContent: cell, isCritical: bool, msgValu
 /// - pubkey
 fun processVoteForProposal(sender: address, queryId: int, body: slice) {
     val signature = body.loadBits(512);
-    val signedCs = body;
     val signed = SignedProposalVote.fromSlice(body);
+
+    var data = lazy Storage.load();
+    val (proposalCs, found) = data.proposals.uDictGet(PROPOSALS_KEY_LEN, signed.proposalHash);
+    assert(found, 35);
+    val proposal = ConfigProposal.fromSlice(proposalCs!);
+    assert(proposal.expireAt > blockchain.now(), 35);
+
+    val currentVsetId = CurrentVset.load().vset.hash();
+    val signedCs = beginCell()
+        .storeUint(SIGNED_PROPOSAL_VOTE_TAG, 32)
+        .storeUint(signed.validatorIdx, 16)
+        .storeUint(signed.proposalHash, 256)
+        .storeUint(currentVsetId, 256)
+        .storeUint(proposal.instanceId, 64)
+        .endCell()
+        .beginParse();
 
     // Verify message signature.
     var validatorCs = CurrentVset.getValidatorDescription(signed.validatorIdx);
     val validator = ValidatorDescr.readFromSlice(mutate validatorCs!);
+    assert(validator.pubkey != 0, 34);
     assert(isSliceSignatureValid(signedCs, signature, validator.pubkey), 34);
 
     // Handle vote.
-    var data = lazy Storage.load();
     val status = proceedRegisterVote(
         mutate data,
         signed.proposalHash,
@@ -872,13 +966,14 @@ fun proposalToTuple(cs: slice) {
         val (voterId, _, found) = proposal.voters.uDictGetPrev(VOTES_KEY_LEN, iterNext);
         if (found) {
             iterNext = voterId!;
-            listPrepend(voterId!, votersList);
+            votersList = listPrepend(voterId!, votersList);
         }
     } while (found);
 
     val content = proposal.content.load();
     return [
         proposal.expireAt,
+        proposal.instanceId,
         proposal.isCritical,
         [content.paramIdx, content.paramValue, content.prevParamValueHash] as tuple,
         proposal.vsetId,

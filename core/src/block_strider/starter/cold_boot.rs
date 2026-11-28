@@ -15,6 +15,7 @@ use tycho_block_util::queue::QueueDiffStuff;
 use tycho_block_util::state::{
     RefMcStateHandle, ShardStateStuff, check_zerostate_proof, prepare_master_state_proof,
 };
+use tycho_network::PeerId;
 use tycho_storage::fs::FileBuilder;
 use tycho_types::models::*;
 use tycho_types::prelude::*;
@@ -23,10 +24,11 @@ use tycho_util::futures::JoinTask;
 use tycho_util::sync::rayon_run;
 use tycho_util::time::now_sec;
 
-use super::{ColdBootType, StarterInner, ZerostateProvider};
+use super::starter_client::PersistentStateDownloadBudget;
+use super::{ColdBootType, QueueStateHandler, StarterInner, ZerostateProvider};
 use crate::block_strider::{CheckProof, ProofChecker};
 use crate::blockchain_rpc::BlockchainRpcClient;
-use crate::overlay_client::PunishReason;
+use crate::overlay_client::{Neighbour, PunishReason, QueryResponseHandle};
 use crate::proto::blockchain::{KeyBlockProof, ZerostateProof};
 use crate::storage::shard_state::{RawImportSession, StoreStateRawError};
 use crate::storage::{
@@ -123,7 +125,7 @@ impl StarterInner {
         }
 
         let node_state = self.storage.node_state();
-        let block_id = node_state
+        let mut block_id = node_state
             .load_init_mc_block_id()
             .unwrap_or(self.zerostate.as_block_id());
         anyhow::ensure!(
@@ -137,6 +139,28 @@ impl StarterInner {
                 "stored zerostate id mismatch: stored={stored_zerostate_id:?}, expected={:?}",
                 self.zerostate
             );
+        }
+
+        if block_id.seqno > self.zerostate.seqno {
+            let handles = self.storage.block_handle_storage();
+            let valid = handles
+                .load_handle(&block_id)
+                .is_some_and(|handle| handle.is_key_block() && handle.has_proof());
+            if !valid {
+                let fallback = handles
+                    .key_blocks_iterator(KeyBlocksDirection::Backward)
+                    .find(|id| {
+                        id.seqno > self.zerostate.seqno
+                            && handles
+                                .load_handle(id)
+                                .is_some_and(|h| h.is_key_block() && h.has_proof())
+                    })
+                    .unwrap_or(self.zerostate.as_block_id());
+                tracing::warn!(invalid_init_block_id = %block_id, fallback = %fallback,
+                    "stored init block is not a key block; recovering");
+                node_state.store_init_mc_block_id(&fallback);
+                block_id = fallback;
+            }
         }
 
         tracing::info!(init_block_id = %block_id, "preparing init block");
@@ -231,8 +255,8 @@ impl StarterInner {
 
             async move {
                 while let Some(block_id) = tasks_rx.recv().await {
-                    // TODO: add retry count to interrupt infinite loop
-                    'inner: loop {
+                    let mut failures = 0usize;
+                    loop {
                         tracing::debug!(%block_id, "start downloading next key blocks");
 
                         let res = blockchain_rpc_client
@@ -242,19 +266,16 @@ impl StarterInner {
                         match res {
                             Ok(res) => {
                                 let (handle, data) = res.split();
-                                handle.accept();
-
-                                if ids_tx.send((block_id, data.block_ids)).is_err() {
+                                if ids_tx.send((block_id, handle, data.block_ids)).is_err() {
                                     tracing::debug!(%block_id, "stop downloading next key blocks");
                                     return;
                                 }
-
-                                break 'inner;
+                                break;
                             }
                             Err(e) => {
                                 tracing::warn!(%block_id, "failed to download key block ids: {e:?}");
-
-                                tokio::time::sleep(Duration::from_secs(1)).await;
+                                failures = failures.saturating_add(1);
+                                tokio::time::sleep(key_block_retry_delay(failures)).await;
                             }
                         }
                     }
@@ -277,7 +298,26 @@ impl StarterInner {
         };
 
         let mut retry_counter = 0usize;
-        while let Some((requested_key_block, ids)) = ids_rx.recv().await {
+        let mut failed_batch_counter = 0usize;
+        while let Some((requested_key_block, handle, ids)) = ids_rx.recv().await {
+            let mut prev_seqno = requested_key_block.seqno;
+            let valid_ids = ids.len() <= BLOCKS_PER_BATCH as usize
+                && ids.iter().all(|id| {
+                    let valid = id.shard == ShardIdent::MASTERCHAIN && id.seqno > prev_seqno;
+                    prev_seqno = id.seqno;
+                    valid
+                });
+            if !valid_ids {
+                tracing::warn!(%requested_key_block, count = ids.len(), "invalid key block ids response");
+                handle.reject().punish(PunishReason::Malicious);
+                failed_batch_counter = failed_batch_counter.saturating_add(1);
+                tokio::time::sleep(key_block_retry_delay(failed_batch_counter)).await;
+                tasks_tx.send(requested_key_block)?;
+                continue;
+            }
+            // The ID supplier is responsible for the ID list, not for proof responses
+            // fetched from independently selected peers.
+            handle.accept();
             let stream = futures_util::stream::iter(ids)
                 .map(|block_id| {
                     JoinTask::new(download_block_proof_task(
@@ -286,24 +326,45 @@ impl StarterInner {
                         block_id,
                     ))
                 })
-                .buffered(PARALLEL_REQUESTS);
+                .buffer_unordered(PARALLEL_REQUESTS);
 
-            let mut proofs = stream.collect::<Vec<_>>().await;
-            proofs.sort_by_key(|x| *x.id());
+            let mut stream = pin!(stream);
+            let mut proofs = Vec::new();
+            let mut unavailable = false;
+            while let Some(proof) = stream.next().await {
+                match proof {
+                    Some(proof) => proofs.push(proof),
+                    None => {
+                        unavailable = true;
+                        break;
+                    }
+                }
+            }
+            if unavailable {
+                failed_batch_counter = failed_batch_counter.saturating_add(1);
+                tokio::time::sleep(key_block_retry_delay(failed_batch_counter)).await;
+                tasks_tx.send(requested_key_block)?;
+                continue;
+            }
+            proofs.sort_by_key(|(proof, _)| *proof.id());
 
             // Save previous key block to restart downloading in case of error
             let fallback_key_block = prev_key_block.clone();
 
             let now_utime = now_sec();
             let mut has_newer = false;
+            let mut invalid_proof = false;
             let proofs_len = proofs.len();
-            for (index, proof) in proofs.into_iter().enumerate() {
+            for (index, (proof, proof_source)) in proofs.into_iter().enumerate() {
                 // Verify block proof
                 match prev_key_block.check_next_proof(&proof.data) {
                     Ok(meta)
                         if satisfies_offset(meta.gen_utime, now_utime)
                             && satisfies_seqno(meta.ref_by_mc_seqno) =>
                     {
+                        if let Some(source) = proof_source {
+                            source.accept();
+                        }
                         // Save block proof
                         let handle = self
                             .storage
@@ -334,20 +395,37 @@ impl StarterInner {
                         };
                     }
                     Ok(_) => {
+                        if let Some(source) = proof_source {
+                            source.accept();
+                        }
                         has_newer = true;
                         break;
                     }
                     Err(e) => {
-                        tracing::warn!("got invalid key block proof: {e:?}");
-
-                        // Restart downloading proofs
-                        tasks_tx.send(*fallback_key_block.handle().id())?;
+                        tracing::warn!("got invalid key block proof: {:?}", e.error());
+                        if let Some(source) = proof_source {
+                            if e.is_intrinsic() {
+                                source.reject().punish(PunishReason::Malicious);
+                            } else {
+                                // The ID supplier may have skipped a key block;
+                                // that does not implicate this proof server.
+                                source.ignore();
+                            }
+                        }
+                        invalid_proof = true;
                         prev_key_block = fallback_key_block;
-
                         break;
                     }
                 }
             }
+
+            if invalid_proof {
+                failed_batch_counter = failed_batch_counter.saturating_add(1);
+                tokio::time::sleep(key_block_retry_delay(failed_batch_counter)).await;
+                tasks_tx.send(*prev_key_block.handle().id())?;
+                continue;
+            }
+            failed_batch_counter = 0;
 
             let last_utime = prev_key_block.handle().gen_utime();
             let no_proofs = proofs_len == 0;
@@ -920,7 +998,15 @@ impl StarterInner {
                         block_id.shard,
                         meta.split_depth,
                         meta.parts.iter().copied(),
-                    ) {
+                    )
+                    .and_then(|_| {
+                        downloaded_persistent_state_bundle_size(
+                            &state_file,
+                            meta,
+                            self.blockchain_rpc_client.persistent_state_size_limit(),
+                        )
+                        .map(|_| ())
+                    }) {
                         Ok(()) => StoreZeroStateFrom::File(downloaded_persistent_state_bundle(
                             &state_file,
                             meta,
@@ -946,15 +1032,22 @@ impl StarterInner {
         }
 
         // Try download the state
+        let mut avoid_peer = None;
         for attempt in 0..MAX_PERSISTENT_STATE_RETRIES {
             let mut bundle = match self
-                .download_persistent_state_bundle(block_id, PersistentStateKind::Shard, &state_file)
+                .download_persistent_state_bundle(
+                    block_id,
+                    PersistentStateKind::Shard,
+                    &state_file,
+                    &mut avoid_peer,
+                )
                 .await
             {
                 Ok(bundle) => bundle,
                 Err(e) => {
                     tracing::error!(attempt, "failed to download persistent shard state: {e:?}");
                     remove_downloaded_state_files().await;
+                    tokio::time::sleep(persistent_state_retry_delay(attempt)).await;
                     continue;
                 }
             };
@@ -987,7 +1080,9 @@ impl StarterInner {
                     tracing::error!("failed to store shard state file: {e:?}");
                     match e.downcast_ref::<StoreStateRawError>() {
                         Some(StoreStateRawError::BeforeApply(_)) => {
+                            avoid_peer = punish_invalid_state(bundle.source.as_ref(), &e);
                             remove_downloaded_state_files().await;
+                            tokio::time::sleep(persistent_state_retry_delay(attempt)).await;
                             continue;
                         }
                         _ => {
@@ -1158,7 +1253,7 @@ impl StarterInner {
         let state_file_path = state_file.path().to_owned();
 
         // NOTE: Intentionally dont spawn yet
-        let remove_state_file = async move {
+        let remove_state_file = || async {
             if let Err(e) = tokio::fs::remove_file(&state_file_path).await
                 && e.kind() != std::io::ErrorKind::NotFound
             {
@@ -1181,27 +1276,49 @@ impl StarterInner {
             }
         };
 
+        let mut avoid_peer = None;
         for attempt in 0..MAX_PERSISTENT_STATE_RETRIES {
-            let file = match self
-                .download_persistent_state_file(block_id, PersistentStateKind::Queue, &state_file)
+            let (file, source) = match self
+                .download_persistent_state_file(
+                    block_id,
+                    PersistentStateKind::Queue,
+                    &state_file,
+                    &mut avoid_peer,
+                )
                 .await
             {
                 Ok(file) => file,
                 Err(e) => {
                     tracing::error!(attempt, "failed to download persistent queue state: {e:?}");
+                    remove_state_file().await;
+                    tokio::time::sleep(persistent_state_retry_delay(attempt)).await;
                     continue;
                 }
             };
 
-            self.queue_state_handler
-                .import_from_file(top_update, file, block_id)
-                .await?;
+            match import_queue_state_attempt(
+                self.queue_state_handler.as_ref(),
+                top_update,
+                file,
+                block_id,
+                source.as_ref(),
+            )
+            .await
+            {
+                QueueStateImport::Accepted => {}
+                QueueStateImport::Retry(peer) => {
+                    avoid_peer = peer;
+                    remove_state_file().await;
+                    tokio::time::sleep(persistent_state_retry_delay(attempt)).await;
+                    continue;
+                }
+            }
 
             try_save_persistent(block_handle, state_file)
                 .await
                 .context("failed to store persistent queue state")?;
 
-            remove_state_file.await;
+            remove_state_file().await;
 
             tracing::info!("using the downloaded queue state");
             return Ok(());
@@ -1215,15 +1332,16 @@ impl StarterInner {
         block_id: &BlockId,
         kind: PersistentStateKind,
         state_file: &FileBuilder,
-    ) -> Result<File> {
+        avoid_peer: &mut Option<PeerId>,
+    ) -> Result<(File, Option<Neighbour>)> {
         let mut bundle = self
-            .download_persistent_state_bundle(block_id, kind, state_file)
+            .download_persistent_state_bundle(block_id, kind, state_file, avoid_peer)
             .await?;
         anyhow::ensure!(
             bundle.parts.is_empty(),
             "single-file persistent state download received split bundle"
         );
-        bundle.main.read(true).open()
+        Ok((bundle.main.read(true).open()?, bundle.source))
     }
 
     async fn download_persistent_state_bundle(
@@ -1231,7 +1349,9 @@ impl StarterInner {
         block_id: &BlockId,
         kind: PersistentStateKind,
         state_file: &FileBuilder,
+        avoid_peer: &mut Option<PeerId>,
     ) -> Result<DownloadedPersistentStateBundle> {
+        let bundle_limit = self.blockchain_rpc_client.persistent_state_size_limit();
         let mut temp_file = state_file.with_extension("temp");
         let temp_file_path = temp_file.path().to_owned();
         scopeguard::defer! {
@@ -1243,14 +1363,32 @@ impl StarterInner {
         let client = &self.starter_client;
         loop {
             if kind == PersistentStateKind::Queue && state_file.exists() {
-                return Ok(DownloadedPersistentStateBundle {
-                    main: state_file.clone(),
-                    parts: Vec::new(),
-                    split_depth: 0,
-                });
+                let meta = PersistentStateMeta::new(0, Vec::new());
+                match downloaded_persistent_state_bundle_size(state_file, &meta, bundle_limit) {
+                    Ok(_) => {
+                        return Ok(DownloadedPersistentStateBundle {
+                            main: state_file.clone(),
+                            parts: Vec::new(),
+                            split_depth: 0,
+                            source: None,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "removing oversized downloaded persistent queue state: {e:?}"
+                        );
+                        remove_downloaded_persistent_state_files(
+                            state_file.path(),
+                            meta_file.path(),
+                            &[],
+                        )
+                        .await;
+                        downloaded_persistent_state_bundle_size(state_file, &meta, bundle_limit)?;
+                    }
+                }
             }
 
-            let local_meta = match kind {
+            let mut local_meta = match kind {
                 PersistentStateKind::Shard => {
                     PersistentStateMeta::read_from_file(meta_file.path())?
                 }
@@ -1264,7 +1402,11 @@ impl StarterInner {
                     block_id.shard,
                     meta.split_depth,
                     meta.parts.iter().copied(),
-                ) {
+                )
+                .and_then(|_| {
+                    downloaded_persistent_state_bundle_size(state_file, meta, bundle_limit)
+                        .map(|_| ())
+                }) {
                     Ok(()) => return Ok(downloaded_persistent_state_bundle(state_file, meta)),
                     Err(e) => {
                         tracing::warn!("removing invalid downloaded persistent state files: {e:?}");
@@ -1274,35 +1416,38 @@ impl StarterInner {
                             &meta.parts,
                         )
                         .await;
+                        local_meta = None;
                     }
                 }
             }
 
-            let mut pending_state = client.find_persistent_state(block_id, kind).await?;
+            let mut pending_state = client
+                .find_persistent_state_avoiding(block_id, kind, *avoid_peer)
+                .await?;
+            let source = pending_state.source.clone();
+            // the starter client is trait-based, so keep this boundary check for non-RPC providers
+            let validation = match kind {
+                PersistentStateKind::Shard => validate_persistent_state_split_metadata(
+                    block_id.shard,
+                    pending_state.split_depth,
+                    pending_state.parts.iter().map(|part| part.prefix),
+                ),
+                PersistentStateKind::Queue => {
+                    if pending_state.split_depth != 0 || !pending_state.parts.is_empty() {
+                        Err(anyhow::anyhow!("unexpected split persistent queue state"))
+                    } else {
+                        Ok(())
+                    }
+                }
+            };
+            if let Err(e) = validation {
+                *avoid_peer = punish_invalid_state(source.as_ref(), &e);
+                return Err(e);
+            }
             let remote_meta = PersistentStateMeta::new(
                 pending_state.split_depth,
                 pending_state.parts.iter().map(|part| part.prefix).collect(),
             );
-            // the starter client is trait-based, so keep this boundary check for non-RPC providers
-            match kind {
-                PersistentStateKind::Shard => {
-                    validate_persistent_state_split_metadata(
-                        block_id.shard,
-                        remote_meta.split_depth,
-                        remote_meta.parts.iter().copied(),
-                    )?;
-                }
-                PersistentStateKind::Queue => {
-                    anyhow::ensure!(
-                        remote_meta.split_depth == 0,
-                        "unexpected split depth for persistent queue"
-                    );
-                    anyhow::ensure!(
-                        pending_state.parts.is_empty(),
-                        "unexpected parts for persistent queue"
-                    );
-                }
-            }
 
             // remove previously downloaded persistent shard state files
             // if local meta doe not match the remote one
@@ -1322,14 +1467,22 @@ impl StarterInner {
             }
 
             if is_downloaded_persistent_state_ready(state_file, &remote_meta) {
-                return Ok(downloaded_persistent_state_bundle(state_file, &remote_meta));
+                downloaded_persistent_state_bundle_size(state_file, &remote_meta, bundle_limit)?;
+                let mut bundle = downloaded_persistent_state_bundle(state_file, &remote_meta);
+                bundle.source = source;
+                return Ok(bundle);
             }
+
+            let existing_size =
+                downloaded_persistent_state_bundle_size(state_file, &remote_meta, bundle_limit)?;
+            let budget = PersistentStateDownloadBudget::new(bundle_limit, existing_size)?;
 
             let parts_to_download = pending_state.parts.clone();
             let download_part = pending_state.download_part.take();
             if !state_file.exists() {
                 let output = temp_file.write(true).create(true).truncate(true).open()?;
-                _ = (pending_state.download)(output).await?;
+                let output = (pending_state.download)(budget.wrap(output)).await?;
+                drop(output.into_inner());
 
                 tokio::fs::rename(temp_file.path(), state_file.path()).await?;
             }
@@ -1355,14 +1508,27 @@ impl StarterInner {
                         .create(true)
                         .truncate(true)
                         .open()?;
-                    _ = download_part(part.clone(), output).await?;
+                    let output = download_part(part.clone(), budget.wrap(output)).await?;
+                    drop(output.into_inner());
 
                     tokio::fs::rename(temp_part_file.path(), part_file.path()).await?;
                 }
             }
 
             if is_downloaded_persistent_state_ready(state_file, &remote_meta) {
-                return Ok(downloaded_persistent_state_bundle(state_file, &remote_meta));
+                let actual_size = downloaded_persistent_state_bundle_size(
+                    state_file,
+                    &remote_meta,
+                    bundle_limit,
+                )?;
+                anyhow::ensure!(
+                    actual_size == budget.used(),
+                    "persistent state bundle accounting mismatch: files={actual_size}, budget={}",
+                    budget.used()
+                );
+                let mut bundle = downloaded_persistent_state_bundle(state_file, &remote_meta);
+                bundle.source = source;
+                return Ok(bundle);
             }
 
             // NOTE: File will be loaded on the next iteration of the loop.
@@ -1380,6 +1546,38 @@ fn is_downloaded_persistent_state_ready(
             .all(|(_, file)| file.exists())
 }
 
+fn downloaded_persistent_state_bundle_size(
+    state_file: &FileBuilder,
+    meta: &PersistentStateMeta,
+    limit: u64,
+) -> Result<u64> {
+    let part_files = downloaded_persistent_state_part_files(state_file, meta);
+    let mut total = 0u64;
+    for file in std::iter::once(state_file).chain(part_files.iter().map(|(_, file)| file)) {
+        if !file.exists() {
+            continue;
+        }
+
+        let len = std::fs::metadata(file.path())
+            .with_context(|| {
+                format!(
+                    "failed to read downloaded persistent state file metadata: {}",
+                    file.path().display()
+                )
+            })?
+            .len();
+        total = total
+            .checked_add(len)
+            .context("persistent state bundle decompressed size overflow")?;
+        anyhow::ensure!(
+            total <= limit,
+            "persistent state bundle exceeds decompressed size limit: {total} > {limit}"
+        );
+    }
+
+    Ok(total)
+}
+
 fn downloaded_persistent_state_bundle(
     state_file: &FileBuilder,
     meta: &PersistentStateMeta,
@@ -1388,6 +1586,7 @@ fn downloaded_persistent_state_bundle(
         main: state_file.clone(),
         parts: downloaded_persistent_state_part_files(state_file, meta),
         split_depth: meta.split_depth,
+        source: None,
     }
 }
 
@@ -1434,17 +1633,137 @@ async fn remove_downloaded_persistent_state_files(
     }
 }
 
+#[cfg(test)]
+mod resource_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tycho_storage::fs::Dir;
+
+    use super::*;
+
+    struct RejectFirstState(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl QueueStateHandler for RejectFirstState {
+        async fn import_from_file(
+            &self,
+            _top_update: &OutMsgQueueUpdates,
+            _file: File,
+            _block_id: &BlockId,
+        ) -> Result<()> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                anyhow::bail!("invalid queue state")
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_queue_state_retries_with_peer_penalty() -> Result<()> {
+        let handler = RejectFirstState(AtomicUsize::new(0));
+        let bad_peer = Neighbour::new(PeerId([1; 32]), u32::MAX, &Duration::from_millis(100));
+        let good_peer = Neighbour::new(PeerId([2; 32]), u32::MAX, &Duration::from_millis(100));
+        let bad_score = bad_peer.get_stats().score;
+        let top_update = OutMsgQueueUpdates {
+            diff_hash: HashBytes::ZERO,
+            tail_len: 0,
+        };
+        let block_id = BlockId {
+            shard: ShardIdent::MASTERCHAIN,
+            seqno: 1,
+            root_hash: HashBytes::ZERO,
+            file_hash: HashBytes::ZERO,
+        };
+        let file = tempfile::tempfile()?;
+        let avoid = match import_queue_state_attempt(
+            &handler,
+            &top_update,
+            file,
+            &block_id,
+            Some(&bad_peer),
+        )
+        .await
+        {
+            QueueStateImport::Retry(peer) => peer,
+            QueueStateImport::Accepted => anyhow::bail!("bad peer was accepted"),
+        };
+        assert_eq!(avoid, Some(*bad_peer.peer_id()));
+        assert!(bad_peer.get_stats().score < bad_score);
+        assert!(persistent_state_retry_delay(0) > Duration::ZERO);
+        assert!(persistent_state_retry_delay(usize::MAX) <= Duration::from_secs(2));
+
+        assert!(matches!(
+            import_queue_state_attempt(
+                &handler,
+                &top_update,
+                tempfile::tempfile()?,
+                &block_id,
+                Some(&good_peer),
+            )
+            .await,
+            QueueStateImport::Accepted
+        ));
+        assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn key_block_retry_delay_remains_bounded_after_transient_failures() {
+        let delays: Vec<_> = (1..=8).map(key_block_retry_delay).collect();
+        assert_eq!(delays[0], Duration::from_secs(1));
+        assert_eq!(delays[2], Duration::from_secs(4));
+        assert_eq!(delays[5], Duration::from_secs(32));
+        assert_eq!(delays[7], Duration::from_secs(32));
+        assert_eq!(key_block_retry_delay(usize::MAX), Duration::from_secs(32));
+    }
+
+    #[test]
+    fn proof_server_is_not_blamed_for_context_dependent_linkage_failure() {
+        let skipped_key_block = KeyProofError::ContextDependent(anyhow::anyhow!(
+            "previous key block does not match the proof"
+        ));
+        assert!(!skipped_key_block.is_intrinsic());
+        let bad_proof = KeyProofError::Intrinsic(anyhow::anyhow!("invalid proof block hash"));
+        assert!(bad_proof.is_intrinsic());
+    }
+
+    #[test]
+    fn downloaded_bundle_size_is_aggregate_and_uses_actual_file_lengths() -> Result<()> {
+        const LIMIT: u64 = 1024;
+        let temp = tempfile::tempdir()?;
+        let dir = Dir::new(temp.path())?;
+        let mut main = dir.file("state");
+        let main_file = main.write(true).create(true).open()?;
+        main_file.set_len(LIMIT / 2)?;
+
+        let prefix = 0x2000000000000000;
+        let meta = PersistentStateMeta::new(1, vec![prefix]);
+        let mut part = main.with_extension(format!("part_{prefix:016x}"));
+        let part_file = part.write(true).create(true).open()?;
+        part_file.set_len(LIMIT / 2)?;
+
+        assert_eq!(
+            downloaded_persistent_state_bundle_size(&main, &meta, LIMIT)?,
+            LIMIT
+        );
+        part_file.set_len(LIMIT / 2 + 1)?;
+        assert!(downloaded_persistent_state_bundle_size(&main, &meta, LIMIT).is_err());
+        Ok(())
+    }
+}
+
 struct DownloadedPersistentStateBundle {
     main: FileBuilder,
     parts: Vec<(u64, FileBuilder)>,
     split_depth: u8,
+    source: Option<Neighbour>,
 }
 
 async fn download_block_proof_task(
     storage: CoreStorage,
     rpc_client: BlockchainRpcClient,
     block_id: BlockId,
-) -> BlockProofStuffAug {
+) -> Option<(BlockProofStuffAug, Option<QueryResponseHandle>)> {
     let block_storage = storage.block_storage();
     let block_handle_storage = storage.block_handle_storage();
 
@@ -1452,11 +1771,10 @@ async fn download_block_proof_task(
     if let Some(handle) = block_handle_storage.load_handle(&block_id)
         && let Ok(proof) = block_storage.load_block_proof(&handle).await
     {
-        return WithArchiveData::loaded(proof);
+        return Some((WithArchiveData::loaded(proof), None));
     }
 
-    // TODO: add retry count to interrupt infinite loop
-    loop {
+    for _ in 0..MAX_KEY_BLOCK_PROOF_RETRIES {
         let res = rpc_client.get_key_block_proof(&block_id).await;
 
         match res {
@@ -1470,12 +1788,11 @@ async fn download_block_proof_task(
 
                 match BlockProofStuff::deserialize(&block_id, &data) {
                     Ok(proof) => {
-                        handle.accept();
-                        return WithArchiveData::new(proof, data);
+                        return Some((WithArchiveData::new(proof, data), Some(handle)));
                     }
                     Err(e) => {
                         tracing::error!(%block_id, "failed to deserialize block proof: {e:?}");
-                        handle.reject();
+                        handle.reject().punish(PunishReason::Malicious);
                     }
                 }
             }
@@ -1487,6 +1804,8 @@ async fn download_block_proof_task(
         // TODO: Backoff
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+
+    None
 }
 
 fn make_shard_state(global_id: i32, shard_ident: ShardIdent, now: u32) -> Result<(BlockId, Bytes)> {
@@ -1532,10 +1851,20 @@ impl InitBlock {
         }
     }
 
-    fn check_next_proof(&self, next_proof: &BlockProofStuff) -> Result<NewBlockMeta> {
+    fn check_next_proof(
+        &self,
+        next_proof: &BlockProofStuff,
+    ) -> Result<NewBlockMeta, KeyProofError> {
         let (virt_block, virt_block_info) = next_proof
             .pre_check_block_proof()
-            .context("Failed to pre check block proof")?;
+            .context("Failed to pre check block proof")
+            .map_err(KeyProofError::Intrinsic)?;
+
+        if !virt_block_info.key_block {
+            return Err(KeyProofError::Intrinsic(anyhow::anyhow!(
+                "expected a key block proof"
+            )));
+        }
 
         let res = NewBlockMeta {
             is_key_block: virt_block_info.key_block,
@@ -1562,9 +1891,63 @@ impl InitBlock {
             }
         }
         .map(move |_| res)
+        .map_err(KeyProofError::ContextDependent)
+    }
+}
+
+#[derive(Debug)]
+enum KeyProofError {
+    Intrinsic(anyhow::Error),
+    ContextDependent(anyhow::Error),
+}
+
+impl KeyProofError {
+    fn is_intrinsic(&self) -> bool {
+        matches!(self, Self::Intrinsic(_))
+    }
+
+    fn error(&self) -> &anyhow::Error {
+        match self {
+            Self::Intrinsic(error) | Self::ContextDependent(error) => error,
+        }
     }
 }
 
 const MAX_EMPTY_PROOF_RETRIES: usize = 10;
+const MAX_KEY_BLOCK_PROOF_RETRIES: usize = 10;
+fn key_block_retry_delay(failures: usize) -> Duration {
+    Duration::from_secs(1 << failures.saturating_sub(1).min(5))
+}
 const MAX_PERSISTENT_STATE_RETRIES: usize = 10;
+fn persistent_state_retry_delay(attempt: usize) -> Duration {
+    Duration::from_millis(100 << attempt.min(4))
+}
+
+fn punish_invalid_state(source: Option<&Neighbour>, error: &anyhow::Error) -> Option<PeerId> {
+    let source = source?;
+    tracing::warn!(peer_id = %source.peer_id(), ?error, "punishing invalid persistent state source");
+    source.punish(PunishReason::Malicious);
+    Some(*source.peer_id())
+}
+
+enum QueueStateImport {
+    Accepted,
+    Retry(Option<PeerId>),
+}
+
+async fn import_queue_state_attempt(
+    handler: &dyn QueueStateHandler,
+    top_update: &OutMsgQueueUpdates,
+    file: File,
+    block_id: &BlockId,
+    source: Option<&Neighbour>,
+) -> QueueStateImport {
+    match handler.import_from_file(top_update, file, block_id).await {
+        Ok(()) => QueueStateImport::Accepted,
+        Err(e) => {
+            tracing::warn!("rejected persistent queue state: {e:?}");
+            QueueStateImport::Retry(punish_invalid_state(source, &e))
+        }
+    }
+}
 const MAX_ZEROSTATE_PROOF_RETRIES: usize = 10;

@@ -28,7 +28,12 @@ pub enum JournalNetworkEvent {
     PointIntegrityError(PeerId, QueryRequestTag, PointIntegrityError),
     // from BcastFilter
     SenderNotAuthor(PeerId, PointId),
+    FarFutureBroadcast(PointId),
     // from Downloader
+    UnresolvedDependency {
+        depender: PeerId,
+        dependency: PointId,
+    },
     ReplacedPoint {
         peer_id: PeerId,
         requested: PointId,
@@ -95,9 +100,11 @@ impl JournalEvent {
 impl JournalNetworkEvent {
     pub fn tag(&self) -> EventTag {
         match self {
-            Self::UnknownQuery(_, _) | Self::BadRequest(_, _, _) | Self::BadResponse(_, _, _) => {
-                EventTag::BadQuery
-            }
+            Self::UnknownQuery(_, _)
+            | Self::BadRequest(_, _, _)
+            | Self::BadResponse(_, _, _)
+            | Self::FarFutureBroadcast(_)
+            | Self::UnresolvedDependency { .. } => EventTag::BadQuery,
             Self::QueryLimitReached(_, _) => EventTag::QueryLimitReached,
             Self::PointIntegrityError(_, _, _) => EventTag::PointIntegrityError,
             Self::SenderNotAuthor(_, _) | Self::ReplacedPoint { .. } => EventTag::ReplacedPoint,
@@ -113,6 +120,8 @@ impl JournalNetworkEvent {
             | Self::PointIntegrityError(peer_id, _, _)
             | Self::SenderNotAuthor(peer_id, _)
             | Self::ReplacedPoint { peer_id, .. } => peer_id,
+            Self::FarFutureBroadcast(point_id) => &point_id.author,
+            Self::UnresolvedDependency { depender, .. } => depender,
         }
     }
 
@@ -125,6 +134,7 @@ impl JournalNetworkEvent {
             | Self::PointIntegrityError(_, _, _)
             | Self::SenderNotAuthor(_, _)
             | Self::ReplacedPoint { .. } => JournalAction::StoreAndCheckBan,
+            Self::FarFutureBroadcast(_) | Self::UnresolvedDependency { .. } => JournalAction::Store,
         }
     }
 
@@ -135,8 +145,11 @@ impl JournalNetworkEvent {
             | Self::BadResponse(_, _, _)
             | Self::QueryLimitReached(_, _)
             | Self::PointIntegrityError(_, _, _) => {}
-            Self::SenderNotAuthor(_, point_id) => {
+            Self::SenderNotAuthor(_, point_id) | Self::FarFutureBroadcast(point_id) => {
                 point_keys.push(point_id.key());
+            }
+            Self::UnresolvedDependency { dependency, .. } => {
+                point_keys.push(dependency.key());
             }
             Self::ReplacedPoint {
                 requested,
@@ -350,6 +363,12 @@ impl Display for JournalNetworkEvent {
             }
             Self::SenderNotAuthor(_, point_id) => {
                 write!(f, "broadcasted other's point: {:?}", point_id.alt())
+            }
+            Self::FarFutureBroadcast(point_id) => {
+                write!(f, "broadcasted far-future point: {:?}", point_id.alt())
+            }
+            Self::UnresolvedDependency { dependency, .. } => {
+                write!(f, "dependency still unresolved: {:?}", dependency.alt())
             }
             Self::ReplacedPoint {
                 requested,

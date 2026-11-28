@@ -780,8 +780,12 @@ impl CollatorStdImpl {
             value_flow.created = created.into();
 
             // Try to recover accumulated fees.
-            value_flow.recovered =
-                Self::compute_recovered_amount(config, created, &shard.fees, total_validator_fees)?;
+            value_flow.recovered = Self::compute_recovered_amount(
+                config,
+                created,
+                &value_flow.fees_collected,
+                total_validator_fees,
+            )?;
 
             // Mint new tokens based on the config.
             value_flow.minted =

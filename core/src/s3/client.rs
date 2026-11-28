@@ -17,7 +17,9 @@ use crate::storage::{
     PersistentStateKind, PersistentStateMeta, PersistentStatePartInfo, PersistentStatePrefix,
     ShardStateWriter, validate_persistent_state_split_metadata,
 };
-use crate::util::downloader::{DownloaderError, DownloaderResponseHandle, download_and_decompress};
+use crate::util::downloader::{
+    DownloadProgress, DownloaderError, DownloaderResponseHandle, download_and_decompress,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct S3ClientConfig {
@@ -54,6 +56,39 @@ pub struct S3ClientConfig {
     /// Default: 10.
     #[serde(default = "default_download_retries")]
     pub download_retries: usize,
+
+    /// Maximum compressed or decompressed archive size.
+    ///
+    /// Default: 64 GiB.
+    #[serde(default = "default_max_download_size")]
+    pub max_archive_download_size: ByteSize,
+
+    /// Maximum compressed or decompressed persistent-state size.
+    ///
+    /// Default: 64 GiB.
+    #[serde(default = "default_max_download_size")]
+    pub max_state_download_size: ByteSize,
+
+    /// Minimum average compressed download rate. Set to 0 to disable the
+    /// rate watchdog. Default: 256 KiB/s after the grace period.
+    #[serde(default = "default_min_stream_download_rate")]
+    pub min_stream_download_rate: ByteSize,
+
+    /// Grace period before enforcing the minimum download rate.
+    /// Default: 30 seconds.
+    #[serde(
+        default = "default_stream_download_grace",
+        with = "tycho_util::serde_helpers::humantime"
+    )]
+    pub stream_download_grace: Duration,
+}
+
+fn default_min_stream_download_rate() -> ByteSize {
+    ByteSize::kib(256)
+}
+
+fn default_stream_download_grace() -> Duration {
+    Duration::from_secs(30)
 }
 
 fn default_chunk_size() -> ByteSize {
@@ -62,6 +97,10 @@ fn default_chunk_size() -> ByteSize {
 
 fn default_download_retries() -> usize {
     10
+}
+
+fn default_max_download_size() -> ByteSize {
+    ByteSize::gib(64)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +131,10 @@ impl S3Client {
             u32::try_from(chunk_size).is_ok(),
             "chunk size must be at most 4 GiB"
         );
+        let max_archive_download_size = NonZeroU64::new(config.max_archive_download_size.as_u64())
+            .context("maximum archive download size must be non-zero")?;
+        let max_state_download_size = NonZeroU64::new(config.max_state_download_size.as_u64())
+            .context("maximum state download size must be non-zero")?;
 
         let client: Arc<DynObjectStore> = {
             let mut b = object_store::aws::AmazonS3Builder::new()
@@ -120,6 +163,12 @@ impl S3Client {
                 state_key_prefix: config.state_key_prefix.clone(),
                 chunk_size: NonZeroU32::new(chunk_size as u32).unwrap(),
                 download_retries: config.download_retries,
+                max_archive_download_size,
+                max_state_download_size,
+                progress: DownloadProgress {
+                    grace: config.stream_download_grace,
+                    min_bytes_per_second: NonZeroU64::new(config.min_stream_download_rate.as_u64()),
+                },
             }),
         })
     }
@@ -193,6 +242,8 @@ impl S3Client {
             target_size,
             chunk_size,
             PARALLEL_REQUESTS,
+            self.inner.max_archive_download_size,
+            self.inner.progress,
             (output, ArchiveVerifier::default()),
             |offset| {
                 let started_at = Instant::now();
@@ -277,6 +328,8 @@ impl S3Client {
 
         // return fast if no manifest or kind is queue
         let Some(meta) = meta else {
+            validate_state_bundle_size(main_size, &[], self.inner.max_state_download_size)
+                .map_err(persistent_state_error)?;
             return Ok(Some(BriefPersistentStateInfo {
                 block_id: *block_id,
                 kind,
@@ -291,6 +344,8 @@ impl S3Client {
             .get_persistent_state_parts_info(block_id, kind, &meta.parts)
             .await?
         {
+            validate_state_bundle_size(main_size, &parts, self.inner.max_state_download_size)
+                .map_err(persistent_state_error)?;
             return Ok(Some(BriefPersistentStateInfo {
                 block_id: *block_id,
                 kind,
@@ -359,6 +414,9 @@ impl S3Client {
 
         let client = &self.inner.client.clone();
 
+        validate_state_bundle_size(info.size, &info.parts, self.inner.max_state_download_size)
+            .map_err(persistent_state_error)?;
+
         let target_size = match part_prefix {
             Some(prefix) => info
                 .parts
@@ -387,6 +445,8 @@ impl S3Client {
             target_size,
             chunk_size,
             PARALLEL_REQUESTS,
+            self.inner.max_state_download_size,
+            self.inner.progress,
             output,
             |offset| {
                 let started_at = Instant::now();
@@ -449,6 +509,9 @@ struct Inner {
     state_key_prefix: String,
     chunk_size: NonZeroU32,
     download_retries: usize,
+    max_archive_download_size: NonZeroU64,
+    max_state_download_size: NonZeroU64,
+    progress: DownloadProgress,
 }
 
 impl Inner {
@@ -548,6 +611,30 @@ fn persistent_state_error(error: anyhow::Error) -> Error {
     }
 }
 
+fn validate_state_bundle_size(
+    main_size: NonZeroU64,
+    parts: &[PersistentStatePartInfo],
+    limit: NonZeroU64,
+) -> anyhow::Result<()> {
+    let mut total = main_size.get();
+    anyhow::ensure!(
+        total <= limit.get(),
+        "persistent state size exceeds configured limit: {total} > {}",
+        limit.get(),
+    );
+    for part in parts {
+        total = total
+            .checked_add(part.size.get())
+            .ok_or_else(|| anyhow::anyhow!("persistent state aggregate size overflow"))?;
+        anyhow::ensure!(
+            total <= limit.get(),
+            "persistent state aggregate size exceeds configured limit: {total} > {}",
+            limit.get(),
+        );
+    }
+    Ok(())
+}
+
 struct DownloaderHandle;
 
 impl DownloaderResponseHandle for DownloaderHandle {
@@ -575,6 +662,9 @@ mod tests {
                     state_key_prefix: String::new(),
                     chunk_size: NonZeroU32::new(1024).unwrap(),
                     download_retries: 1,
+                    max_archive_download_size: NonZeroU64::new(64 * 1024 * 1024 * 1024).unwrap(),
+                    max_state_download_size: NonZeroU64::new(64 * 1024 * 1024 * 1024).unwrap(),
+                    progress: DownloadProgress::default(),
                 }),
             }
         }
@@ -583,6 +673,28 @@ mod tests {
     async fn make_client() -> (S3Client, Arc<InMemory>) {
         let store = Arc::new(InMemory::new());
         (S3Client::new_for_tests(store.clone()), store)
+    }
+
+    #[test]
+    fn persistent_state_bundle_size_is_aggregate_bounded() {
+        let parts = [
+            PersistentStatePartInfo {
+                prefix: 0,
+                size: NonZeroU64::new(30).unwrap(),
+            },
+            PersistentStatePartInfo {
+                prefix: 1,
+                size: NonZeroU64::new(31).unwrap(),
+            },
+        ];
+        assert!(
+            validate_state_bundle_size(
+                NonZeroU64::new(40).unwrap(),
+                &parts,
+                NonZeroU64::new(100).unwrap(),
+            )
+            .is_err()
+        );
     }
 
     fn block_id(shard: ShardIdent) -> BlockId {
@@ -599,6 +711,76 @@ mod tests {
             .put(&path, Bytes::copy_from_slice(bytes).into())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn highly_compressible_archive_spills_without_bypassing_absolute_limit() {
+        use bytes::{BufMut, BytesMut};
+        use tycho_block_util::archive::{ARCHIVE_PREFIX, ArchiveEntryHeader, ArchiveEntryType};
+        use tycho_util::compression::zstd_compress_simple;
+        use tycho_util::fs::TargetWriter;
+
+        let (mut client, store) = make_client().await;
+        let archive_id = 42;
+        let mut archive = ARCHIVE_PREFIX.to_vec();
+        archive.extend(tl_proto::serialize(ArchiveEntryHeader {
+            block_id: block_id(ShardIdent::BASECHAIN),
+            ty: ArchiveEntryType::Block,
+            data_len: 64 * 1024,
+        }));
+        archive.extend(vec![0u8; 64 * 1024]);
+        let compressed = zstd_compress_simple(&archive);
+        assert!(compressed.len() < 8 * 1024);
+        assert!(archive.len() > compressed.len() * 10);
+        put(
+            &store,
+            client.inner.make_archive_key(archive_id),
+            &compressed,
+        )
+        .await;
+
+        let writer = TargetWriter::BoundedBytes {
+            writer: BytesMut::new().writer(),
+            limit: 8 * 1024,
+        };
+        let error = client
+            .download_archive(archive_id, writer)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("archive exceeds in-memory size limit")
+        );
+
+        let writer = TargetWriter::SpillableBytes {
+            writer: BytesMut::new().writer(),
+            limit: 8 * 1024,
+            file: Some(std::io::BufWriter::new(tempfile::tempfile().unwrap())),
+        };
+        let downloaded = client.download_archive(archive_id, writer).await.unwrap();
+        assert!(matches!(downloaded, TargetWriter::File(_)));
+        assert_eq!(downloaded.try_freeze().unwrap().as_ref(), archive);
+
+        Arc::get_mut(&mut client.inner)
+            .unwrap()
+            .max_archive_download_size = NonZeroU64::new(32 * 1024).unwrap();
+        let writer = TargetWriter::SpillableBytes {
+            writer: BytesMut::new().writer(),
+            limit: 8 * 1024,
+            file: Some(std::io::BufWriter::new(tempfile::tempfile().unwrap())),
+        };
+        let error = client
+            .download_archive(archive_id, writer)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("decompressed data exceeds limit")
+        );
     }
 
     #[tokio::test]

@@ -49,9 +49,7 @@ pub struct CollatorConfig {
     /// Default: `false`.
     #[important]
     pub check_value_flow: bool,
-    /// Run additional blockchain config check on collated blocks.
-    ///
-    /// Default: `true`.
+    /// Legacy setting retained for config compatibility. Config admission is always enforced.
     #[important]
     pub validate_config: bool,
     /// Skip some parts of collator logic during sync.

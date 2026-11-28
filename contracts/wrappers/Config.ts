@@ -6,6 +6,7 @@ import {
   Contract,
   ContractProvider,
   Dictionary,
+  DictionaryValue,
   Slice,
   TupleReader,
 } from "@ton/core";
@@ -37,10 +38,10 @@ export function loadConfigData(cs: Slice): ConfigData {
     ),
     seqno: cs.loadUint(32),
     publicKey: cs.loadUintBig(256),
-    proposals: cs.loadDict(Dictionary.Keys.BigUint(256), {
-      parse: loadConfigProposal,
-      serialize: storeConfigProposal,
-    }),
+    proposals: cs.loadDict(
+      Dictionary.Keys.BigUint(256),
+      ConfigProposalValue,
+    ),
   };
 }
 
@@ -57,6 +58,7 @@ export function storeConfigData(src: ConfigData): (builder: Builder) => void {
 export type ConfigProposal = {
   /// Unix timestamp when the proposal expires.
   expireAt: number;
+  instanceId: bigint;
   /// Info about the updated config parameter.
   content: ConfigProposalContent;
   /// Whether updated parameter was considered critical at the
@@ -87,17 +89,16 @@ export function loadConfigProposal(cs: Slice): ConfigProposal {
   }
 
   const expireAt = cs.loadUint(32);
+  const instanceId = cs.loadUintBig(64);
   const contentCs = cs.loadRef().asSlice();
   const content = loadConfigProposalContent(contentCs);
   contentCs.endParse();
   return {
     expireAt,
+    instanceId,
     content,
     isCritical: cs.loadBoolean(),
-    voters: cs.loadDict(Dictionary.Keys.Uint(16), {
-      parse: loadConfigProposalVote,
-      serialize: storeConfigProposalVote,
-    }),
+    voters: cs.loadDict(Dictionary.Keys.Uint(16), ConfigProposalVoteValue),
     weightRemaining: cs.loadIntBig(64),
     vsetId: cs.loadUintBig(256),
     roundsRemaining: cs.loadUint(8),
@@ -113,6 +114,7 @@ export function storeConfigProposal(
     builder
       .storeUint(CONFIG_PROPOSAL_TAG, 8)
       .storeUint(src.expireAt, 32)
+      .storeUint(src.instanceId, 64)
       .storeRef(
         beginCell().store(storeConfigProposalContent(src.content)).endCell()
       )
@@ -125,6 +127,15 @@ export function storeConfigProposal(
       .storeUint(src.losses, 8);
   };
 }
+
+const ConfigProposalValue: DictionaryValue<ConfigProposal> = {
+  serialize: (src, builder) => builder.store(storeConfigProposal(src)),
+  parse: (cs) => {
+    const proposal = loadConfigProposal(cs);
+    cs.endParse();
+    return proposal;
+  },
+};
 
 /// Config proposal content to apply.
 export type ConfigProposalContent = {
@@ -182,6 +193,15 @@ export function storeConfigProposalVote(
 ): (builder: Builder) => void {
   return (builder) => builder.storeUint(src.createdAt, 32);
 }
+
+const ConfigProposalVoteValue: DictionaryValue<ConfigProposalVote> = {
+  serialize: (src, builder) => builder.store(storeConfigProposalVote(src)),
+  parse: (cs) => {
+    const vote = loadConfigProposalVote(cs);
+    cs.endParse();
+    return vote;
+  },
+};
 
 export class Config implements Contract {
   constructor(
@@ -301,6 +321,7 @@ export class Config implements Contract {
 
 export type ParsedConfigProposal = {
   expireAt: number;
+  instanceId: bigint;
   isCritical: boolean;
   content: ConfigProposalContent;
   vsetId: bigint;
@@ -311,14 +332,36 @@ export type ParsedConfigProposal = {
   wins: number;
 };
 
+// Expiry is checked against proposal state, not included in a validator's signature.
+export function makeSignedProposalVoteData(
+  validatorIdx: number,
+  proposalHash: Buffer,
+  vsetHash: Buffer,
+  instanceId: bigint,
+): Buffer {
+  assert(proposalHash.length === 32 && vsetHash.length === 32);
+  const data = Buffer.alloc(4 + 2 + 32 + 32 + 8);
+  data.writeUInt32BE(0x566f7445, 0);
+  data.writeUInt16BE(validatorIdx, 4);
+  proposalHash.copy(data, 6);
+  vsetHash.copy(data, 38);
+  data.writeBigUInt64BE(instanceId, 70);
+  return data;
+}
+
 function readProposal(reader: TupleReader): ParsedConfigProposal {
+  const expireAt = reader.readNumber();
+  const instanceId = reader.readBigNumber();
+  const isCritical = reader.readBoolean();
+  const content = reader.readTuple();
   return {
-    expireAt: reader.readNumber(),
-    isCritical: reader.readBoolean(),
+    expireAt,
+    instanceId,
+    isCritical,
     content: {
-      paramIdx: reader.readNumber(),
-      paramValue: reader.readCellOpt(),
-      prevParamValueHash: reader.readBigNumberOpt(),
+      paramIdx: content.readNumber(),
+      paramValue: content.readCellOpt(),
+      prevParamValueHash: content.readBigNumberOpt(),
     },
     vsetId: reader.readBigNumber(),
     voters: new Set(

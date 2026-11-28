@@ -7,6 +7,15 @@ use crate::fs::MappedFile;
 pub enum TargetWriter {
     File(std::io::BufWriter<std::fs::File>),
     Bytes(bytes::buf::Writer<BytesMut>),
+    BoundedBytes {
+        writer: bytes::buf::Writer<BytesMut>,
+        limit: usize,
+    },
+    SpillableBytes {
+        writer: bytes::buf::Writer<BytesMut>,
+        limit: usize,
+        file: Option<std::io::BufWriter<std::fs::File>>,
+    },
 }
 
 impl TargetWriter {
@@ -20,6 +29,9 @@ impl TargetWriter {
                 Err(e) => Err(e.into_error()),
             },
             Self::Bytes(data) => Ok(data.into_inner().freeze()),
+            Self::BoundedBytes { writer, .. } | Self::SpillableBytes { writer, .. } => {
+                Ok(writer.into_inner().freeze())
+            }
         }
     }
 }
@@ -29,27 +41,40 @@ impl std::io::Write for TargetWriter {
         match self {
             Self::File(writer) => writer.write(buf),
             Self::Bytes(writer) => writer.write(buf),
+            Self::BoundedBytes { writer, limit } => {
+                let remaining = limit.saturating_sub(writer.get_ref().len());
+                if buf.len() > remaining {
+                    return Err(std::io::Error::other(
+                        "archive exceeds in-memory size limit",
+                    ));
+                }
+                writer.write(buf)
+            }
+            Self::SpillableBytes {
+                writer,
+                limit,
+                file,
+            } => {
+                if buf.len() <= limit.saturating_sub(writer.get_ref().len()) {
+                    return writer.write(buf);
+                }
+                let mut file = file
+                    .take()
+                    .ok_or_else(|| std::io::Error::other("archive spill file unavailable"))?;
+                file.write_all(writer.get_ref())?;
+                file.write_all(buf)?;
+                *self = Self::File(file);
+                Ok(buf.len())
+            }
         }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::File(writer) => writer.flush(),
-            Self::Bytes(writer) => writer.flush(),
-        }
-    }
-
-    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
-        match self {
-            Self::File(writer) => writer.write_all(buf),
-            Self::Bytes(writer) => writer.write_all(buf),
-        }
-    }
-
-    fn write_fmt(&mut self, fmt: std::fmt::Arguments<'_>) -> std::io::Result<()> {
-        match self {
-            Self::File(writer) => writer.write_fmt(fmt),
-            Self::Bytes(writer) => writer.write_fmt(fmt),
+            Self::Bytes(writer)
+            | Self::BoundedBytes { writer, .. }
+            | Self::SpillableBytes { writer, .. } => writer.flush(),
         }
     }
 }

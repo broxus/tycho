@@ -408,7 +408,7 @@ where
         queue_diffs_applied_to_top_blocks: &FastHashMap<ShardIdent, BlockSeqno>,
         init_mc_block_id: Option<BlockId>,
         init_mc_block_reached_on: &mut FastHashMap<ShardIdent, BlockSeqno>,
-    ) -> Result<QueueDiffRequired> {
+    ) -> Result<Option<QueueDiffRequired>> {
         // NOTE: We don't skip prev block ids for shard zerostates because
         // it is quite hard to propagate `ref_by_mc_seqno` here (we construct
         // prev ids based just on `BlockId` here). There seems to be no problems
@@ -419,13 +419,13 @@ where
             || block_id.is_masterchain()
                 && block_id.seqno <= state_node_adapter.zerostate_id().seqno
         {
-            return Ok(QueueDiffRequired::NotRequired);
+            return Ok(Some(QueueDiffRequired::NotRequired));
         }
 
         if let Some(check_res) =
             Self::check_queue_diff_by_applied_boundary(*block_id, queue_diffs_applied_to_top_blocks)
         {
-            return Ok(check_res);
+            return Ok(Some(check_res));
         }
 
         if let Some(init_mc_block_id) = init_mc_block_id {
@@ -438,10 +438,19 @@ where
                 init_mc_block_id.seqno
             } else {
                 // for shard block we should check it's `ref_by_mc_seqno`
-                let ref_by_mc_seqno = state_node_adapter
-                    .get_ref_by_mc_seqno(block_id)
-                    .await?
-                    .unwrap();
+                let Some(ref_by_mc_seqno) =
+                    state_node_adapter.get_ref_by_mc_seqno(block_id).await?
+                else {
+                    if mq_adapter.is_diff_exists(&block_id.as_short_id())? {
+                        // GC may remove block metadata after its diff is persisted.
+                        return Ok(Some(QueueDiffRequired::AlreadyApplied));
+                    }
+                    tracing::warn!(target: tracing_targets::COLLATION_MANAGER,
+                        %block_id,
+                        "missing block metadata while restoring queue",
+                    );
+                    return Ok(None);
+                };
                 if ref_by_mc_seqno <= init_mc_block_id.seqno {
                     init_mc_block_reached_on.insert(block_id.shard, block_id.seqno);
                 }
@@ -457,7 +466,7 @@ where
                 true,
             );
             if check_res.is_not_required() {
-                return Ok(check_res);
+                return Ok(Some(check_res));
             }
         }
 
@@ -466,10 +475,10 @@ where
                 queue_diff_block_id = %block_id.as_short_id(),
                 "previous queue diff apply skipped because it is already applied",
             );
-            return Ok(QueueDiffRequired::AlreadyApplied);
+            return Ok(Some(QueueDiffRequired::AlreadyApplied));
         }
 
-        Ok(QueueDiffRequired::Required)
+        Ok(Some(QueueDiffRequired::Required))
     }
 
     #[tracing::instrument(skip_all, fields(from_mc_block_seqno = ctx.from_mc_block_seqno))]
@@ -518,7 +527,7 @@ where
             let mut prev_block_ids: VecDeque<_> = prev_block_ids.iter().cloned().collect();
 
             while let Some(prev_block_id) = prev_block_ids.pop_front() {
-                match Self::check_stored_queue_diff_preload_required(
+                let Some(preload_required) = Self::check_stored_queue_diff_preload_required(
                     state_node_adapter.as_ref(),
                     &mq_adapter,
                     &prev_block_id,
@@ -527,7 +536,14 @@ where
                     &mut init_mc_block_reached_on,
                 )
                 .await?
-                {
+                else {
+                    for shard in before_tail_block_ids.keys() {
+                        let labels = [("workchain", shard.workchain().to_string())];
+                        metrics::gauge!("tycho_collator_sync_is_running", &labels).set(0);
+                    }
+                    return Ok(res);
+                };
+                match preload_required {
                     QueueDiffRequired::NotRequired => continue,
                     QueueDiffRequired::AlreadyApplied
                     | QueueDiffRequired::NotRequiredCheckSequence => {
@@ -540,7 +556,7 @@ where
                 // load diff to check if it is required
                 let Some(queue_diff_stuff) = state_node_adapter.load_diff(&prev_block_id).await?
                 else {
-                    tracing::debug!(target: tracing_targets::COLLATION_MANAGER,
+                    tracing::warn!(target: tracing_targets::COLLATION_MANAGER,
                         prev_block_id = %prev_block_id,
                         "unable to load prev diff to sync queue state, cancel sync",
                     );
@@ -564,10 +580,18 @@ where
                     // then current will be the first required
                     first_required_diffs.insert(prev_block_id.shard, prev_block_id);
 
-                    let block_stuff = state_node_adapter
-                        .load_block(&prev_block_id)
-                        .await?
-                        .unwrap();
+                    let Some(block_stuff) = state_node_adapter.load_block(&prev_block_id).await?
+                    else {
+                        tracing::warn!(target: tracing_targets::COLLATION_MANAGER,
+                            %prev_block_id,
+                            "unable to load prev block to sync queue state, cancel sync",
+                        );
+                        for shard in before_tail_block_ids.keys() {
+                            let labels = [("workchain", shard.workchain().to_string())];
+                            metrics::gauge!("tycho_collator_sync_is_running", &labels).set(0);
+                        }
+                        return Ok(res);
+                    };
                     let out_msgs = block_stuff.load_extra()?.out_msg_description.load()?;
 
                     let queue_diff_with_messages =

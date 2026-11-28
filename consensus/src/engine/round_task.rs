@@ -17,6 +17,22 @@ use crate::intercom::{
 use crate::models::{Point, PointInfo};
 use crate::storage::MempoolStore;
 
+async fn run_collector_round(
+    collector: Collector,
+    consensus_round: RoundWatch<Consensus>,
+    collector_ctx: CollectCtx,
+    head: DagHead,
+    collector_status_tx: watch::Sender<CollectorStatus>,
+    bcaster_ready_rx: oneshot::Receiver<BroadcasterSignal>,
+) -> TaskResult<Collector> {
+    let next_round = head.next().round();
+    let collector = collector
+        .run(collector_ctx, head, collector_status_tx, bcaster_ready_rx)
+        .await?;
+    consensus_round.set_max(next_round);
+    Ok(collector)
+}
+
 pub struct RoundTaskState {
     pub store: MempoolStore,
     input_buffer: InputBuffer,
@@ -37,7 +53,6 @@ impl RoundTaskState {
             &self.downloader,
             head,
             round_ctx,
-            #[cfg(feature = "mock-feedback")]
             &self.top_known_anchor,
         );
     }
@@ -240,14 +255,14 @@ impl RoundTaskReady {
             let consensus_round = self.state.consensus_round.clone();
             let collector_ctx = CollectCtx::new(round_ctx);
             let head = head.clone();
-            async move {
-                let next_round = head.next().round();
-                let collector = collector
-                    .run(collector_ctx, head, collector_status_tx, bcaster_ready_rx)
-                    .await?;
-                consensus_round.set_max(next_round);
-                Ok(collector)
-            }
+            run_collector_round(
+                collector,
+                consensus_round,
+                collector_ctx,
+                head,
+                collector_status_tx,
+                bcaster_ready_rx,
+            )
         });
 
         let to_forget = self.state.peer_schedule.to_forget();
@@ -360,5 +375,131 @@ impl RoundCtx {
                     .increment(1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::array;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::sync::{oneshot, watch};
+    use tycho_crypto::ed25519::{KeyPair, SecretKey};
+    use tycho_network::PeerId;
+
+    use super::run_collector_round;
+    use crate::dag::DagFront;
+    use crate::effects::{CollectCtx, Ctx, RoundCtx};
+    use crate::engine::lifecycle::FixHistoryFlag;
+    use crate::engine::round_watch::{Consensus, RoundWatch, TopKnownAnchor};
+    use crate::intercom::{BroadcasterSignal, Collector, CollectorStatus};
+    use crate::test_utils;
+
+    const PEER_COUNT: usize = 4;
+
+    #[tokio::test]
+    async fn broadcaster_error_advances_collector_round_without_dag_threshold() {
+        let peers: [(PeerId, Arc<KeyPair>); PEER_COUNT] = array::from_fn(|i| {
+            let keys = Arc::new(KeyPair::from(&SecretKey::from_bytes([i as u8; 32])));
+            (PeerId::from(keys.public_key), keys)
+        });
+        let local_keys = peers[0].1.clone();
+        let merged_conf = test_utils::default_test_config();
+        let (peer_schedule, _stub_downloader, genesis, engine_ctx) =
+            test_utils::make_engine_parts(&merged_conf, &peers, local_keys);
+        let conf = engine_ctx.conf();
+        let round_ctx = RoundCtx::new(&engine_ctx, conf.genesis_round);
+
+        let (mut dag, _committer) = DagFront::new(
+            genesis.info().id(),
+            FixHistoryFlag(false),
+            &peer_schedule,
+            conf,
+        );
+        dag.fill_to_top(conf.genesis_round.next(), &peer_schedule, &round_ctx);
+        let head = dag.head(&peer_schedule);
+        let current_round = head.current().round();
+        let next_round = head.next().round();
+
+        let consensus_round = RoundWatch::<Consensus>::default();
+        assert!(consensus_round.set_max(current_round));
+        let top_known_anchor = RoundWatch::<TopKnownAnchor>::default();
+        let collector = Collector::new(consensus_round.receiver(), top_known_anchor.receiver());
+        let collector_status_tx = watch::Sender::new(CollectorStatus::default());
+        let (bcaster_ready_tx, bcaster_ready_rx) = oneshot::channel();
+        bcaster_ready_tx
+            .send(BroadcasterSignal::Err)
+            .expect("collector signal receiver must be alive");
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            run_collector_round(
+                collector,
+                consensus_round.clone(),
+                CollectCtx::new(&round_ctx),
+                head,
+                collector_status_tx,
+                bcaster_ready_rx,
+            ),
+        )
+        .await
+        .expect("broadcaster error must finish collector")
+        .expect("collector task must not fail");
+
+        assert_eq!(consensus_round.get(), next_round);
+    }
+
+    #[tokio::test]
+    async fn broadcaster_ok_does_not_advance_without_dag_threshold() {
+        let peers: [(PeerId, Arc<KeyPair>); PEER_COUNT] = array::from_fn(|i| {
+            let keys = Arc::new(KeyPair::from(&SecretKey::from_bytes([i as u8; 32])));
+            (PeerId::from(keys.public_key), keys)
+        });
+        let local_keys = peers[0].1.clone();
+        let merged_conf = test_utils::default_test_config();
+        let (peer_schedule, _stub_downloader, genesis, engine_ctx) =
+            test_utils::make_engine_parts(&merged_conf, &peers, local_keys);
+        let conf = engine_ctx.conf();
+        let round_ctx = RoundCtx::new(&engine_ctx, conf.genesis_round);
+
+        let (mut dag, _committer) = DagFront::new(
+            genesis.info().id(),
+            FixHistoryFlag(false),
+            &peer_schedule,
+            conf,
+        );
+        dag.fill_to_top(conf.genesis_round.next(), &peer_schedule, &round_ctx);
+        let head = dag.head(&peer_schedule);
+        let current_round = head.current().round();
+
+        let consensus_round = RoundWatch::<Consensus>::default();
+        assert!(consensus_round.set_max(current_round));
+        let top_known_anchor = RoundWatch::<TopKnownAnchor>::default();
+        let collector = Collector::new(consensus_round.receiver(), top_known_anchor.receiver());
+        let collector_status_tx = watch::Sender::new(CollectorStatus::default());
+        let (bcaster_ready_tx, bcaster_ready_rx) = oneshot::channel();
+        bcaster_ready_tx
+            .send(BroadcasterSignal::Ok)
+            .expect("collector signal receiver must be alive");
+
+        let result = tokio::time::timeout(
+            Duration::from_millis(50),
+            run_collector_round(
+                collector,
+                consensus_round.clone(),
+                CollectCtx::new(&round_ctx),
+                head,
+                collector_status_tx,
+                bcaster_ready_rx,
+            ),
+        )
+        .await;
+
+        assert!(
+            result.is_err(),
+            "collector must still wait for DAG threshold"
+        );
+        assert_eq!(consensus_round.get(), current_round);
     }
 }

@@ -283,10 +283,6 @@ fun conductElection<T>(): bool {
         // Insufficient total stake, postpone election.
         return postponeElection();
     }
-    if (election.failed) {
-        // Do not retry failed election until new stakes arrive.
-        return postponeElection();
-    }
     if (election.finished) {
         // Election finished.
         return false;
@@ -389,7 +385,7 @@ fun ElectionResult.compute(
 
             val key = beginCell() //
                 .storeUint(participant.stake, 128)
-                .storeInt(-participant.time, 32)
+                .storeUint(((1 << 32) - 1) - participant.time, 32)
                 .storeUint(pubkey!, 256)
                 .endCell()
                 .beginParse();
@@ -517,6 +513,9 @@ fun ElectionResult.compute(
             frozen.uDictSetBuilder(256, pubkey, beginCell().storeAny(frozenStakeDescr));
         }
 
+        // Restore the part excluded by maxStake before returning unused funds.
+        stake += participant.stake - min(participant.stake, stakeConfig.maxStake);
+
         // Return unused part of stake to the source address.
         if (stake != 0) {
             creditTo(mutate credits, addr, stake);
@@ -588,8 +587,10 @@ fun syncElectionWithVset<T>(): bool {
     }
     val (cs, found) = data.pastElections.uDictGet(32, election.electAt);
     if (!found) {
-        // No election data in dictionary.
-        return false;
+        // A finished election's stake record was released without its set becoming active.
+        data.currentElection = null;
+        data.save();
+        return true;
     }
 
     // Get vset hash.
@@ -862,6 +863,10 @@ fun processNewStakeImpl<T>(source: address, value: coins, body: slice): int {
     val maxFactor = body.loadUint(32);
     val adnlAddr = body.loadUint(256);
 
+    if (isSmallOrderEd25519Key(pubkey)) {
+        return STAKE_ERR_INVALID_SIGNATURE;
+    }
+
     var signature = body.loadRef().beginParse();
     if (signature.remainingBitsCount() != 512 || signature.remainingRefsCount() != 0) {
         // Invalid signature slice.
@@ -1070,6 +1075,19 @@ fun processConfigVsetResponse<T>(source: address, queryId: int, success: bool) {
         data.unfreezeAll(election.electAt);
         data.currentElection = null;
         data.save();
+    }
+}
+
+/// A bounced config request has no explicit reject reply. Recover the round
+/// using the opcode and election id retained in the bounced body prefix.
+fun processBouncedVsetUpdate<T>(source: address, bouncedBody: slice) {
+    var body = bouncedBody;
+    if (body.remainingBitsCount() < 128) {
+        return;
+    }
+    body.skipBouncedPrefix();
+    if (body.loadUint(32) == CONFIG_OP_SET_NEXT_VALIDATOR_SET) {
+        processConfigVsetResponse<T>(source, body.loadUint(64), false);
     }
 }
 

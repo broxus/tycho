@@ -23,6 +23,16 @@ impl ConfigContract<'_> {
     pub const PARAM_IDX_CONFIG_CODE: i32 = -1000;
     pub const PARAM_IDX_ELECTOR_CODE: i32 = -1001;
 
+    pub const fn is_special_critical_param(param_idx: i32) -> bool {
+        matches!(
+            param_idx,
+            Self::PARAM_IDX_OWN_PUBKEY
+                | Self::PARAM_IDX_CONFIG_CODE
+                | Self::PARAM_IDX_ELECTOR_CODE
+                | 11
+        )
+    }
+
     pub fn make_blockchain_config(&self) -> Result<BlockchainConfig> {
         if let AccountState::Active(state) = &self.0.state
             && let Some(data) = &state.data
@@ -108,19 +118,23 @@ impl ConfigContract<'_> {
         query_id: u64,
         validator_idx: u16,
         proposal_hash: &HashBytes,
+        vset_id: &HashBytes,
+        instance_id: u64,
         keypair: &ed25519::KeyPair,
         signature_context: SignatureContext,
     ) -> Cell {
         const TAG: u32 = 0x566f7465;
         const SIGNED_VOTE_TAG: u32 = 0x566f7445;
 
-        let mut to_sign = Vec::with_capacity(4 + 2 + 32);
-        to_sign.extend_from_slice(&SIGNED_VOTE_TAG.to_be_bytes());
-        to_sign.extend_from_slice(&validator_idx.to_be_bytes());
-        to_sign.extend_from_slice(proposal_hash.as_slice());
+        let mut signed_data = Vec::with_capacity(4 + 2 + 32 + 32 + 8);
+        signed_data.extend_from_slice(&SIGNED_VOTE_TAG.to_be_bytes());
+        signed_data.extend_from_slice(&validator_idx.to_be_bytes());
+        signed_data.extend_from_slice(proposal_hash.as_slice());
+        signed_data.extend_from_slice(vset_id.as_slice());
+        signed_data.extend_from_slice(&instance_id.to_be_bytes());
 
         let signature = {
-            let to_sign = signature_context.apply(&to_sign);
+            let to_sign = signature_context.apply(&signed_data);
             keypair.sign_raw(&to_sign)
         };
 
@@ -128,7 +142,7 @@ impl ConfigContract<'_> {
         b.store_u32(TAG).unwrap();
         b.store_u64(query_id).unwrap();
         b.store_raw(&signature, 512).unwrap();
-        b.store_raw(&to_sign, to_sign.len() as u16 * 8).unwrap();
+        b.store_raw(&signed_data[..38], 38 * 8).unwrap();
         b.build().unwrap()
     }
 }
@@ -136,6 +150,8 @@ impl ConfigContract<'_> {
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfigProposal {
     pub expire_at: u32,
+    #[serde(with = "tycho_util::serde_helpers::string")]
+    pub instance_id: u64,
     pub is_critical: bool,
     pub param_idx: i32,
     #[serde(with = "Boc")]
@@ -150,31 +166,29 @@ pub struct ConfigProposal {
 }
 
 impl ConfigProposal {
+    #[expect(
+        clippy::unused_self,
+        reason = "proposal call sites use this method interface"
+    )]
     pub fn resolve_validator_idx(
         &self,
         params: &BlockchainConfigParams,
         pubkey: &ed25519::PublicKey,
-    ) -> Result<u16> {
-        let vset = 'vset: {
-            for idx in 32..38 {
-                if let Some(vset) = params.as_dict().get(idx)?
-                    && vset.repr_hash() == &self.vset_id
-                {
-                    break 'vset vset.parse::<ValidatorSet>()?;
-                }
-            }
-            anyhow::bail!("no validator set found with hash {}", self.vset_id);
+    ) -> Result<(u16, HashBytes)> {
+        let Some(vset) = params.as_dict().get(34)? else {
+            anyhow::bail!("current validator set is not configured");
         };
+        let vset_id = *vset.repr_hash();
+        let vset = vset.parse::<ValidatorSet>()?;
 
         for (idx, item) in vset.list.iter().enumerate() {
             if &item.public_key == HashBytes::wrap(pubkey.as_bytes()) {
-                return u16::try_from(idx).map_err(|_e| anyhow::anyhow!("invalid validator idx"));
+                let idx =
+                    u16::try_from(idx).map_err(|_e| anyhow::anyhow!("invalid validator idx"))?;
+                return Ok((idx, vset_id));
             }
         }
-        anyhow::bail!(
-            "no public key {pubkey} found in the validator set {}",
-            self.vset_id
-        );
+        anyhow::bail!("no public key {pubkey} found in the current validator set {vset_id}");
     }
 }
 
@@ -183,29 +197,122 @@ impl FromStackValue for ConfigProposal {
         let mut tuple = LazyTuple::from_stack_value(value)?;
 
         let expire_at = tuple.read_next::<u32>()?;
+        let instance_id = tuple.read_next::<u64>()?;
         let is_critical = tuple.read_next::<bool>()?;
         let mut content = tuple.read_next::<LazyTuple>()?;
 
         Ok(Self {
             expire_at,
+            instance_id,
             is_critical,
             param_idx: content.read_next()?,
             param_value: content.read_next()?,
-            prev_param_value_hash: {
-                let (sign, int) = content.read_next::<num_bigint::BigInt>()?.into_parts();
-                if sign == num_bigint::Sign::Minus {
-                    None
-                } else {
-                    Some(HashBytes::from_biguint_lossy(&int))
-                }
-            },
+            prev_param_value_hash: content.read_next()?,
             vset_id: tuple.read_next()?,
             voters: tuple.read_next().map(LispList::into_inner)?,
             weight_remaining: tuple.read_next()?,
             rounds_remaining: tuple.read_next()?,
-            wins: tuple.read_next()?,
             losses: tuple.read_next()?,
+            wins: tuple.read_next()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn special_proposal_params_are_intrinsically_critical() {
+        for param_idx in [
+            ConfigContract::PARAM_IDX_OWN_PUBKEY,
+            ConfigContract::PARAM_IDX_CONFIG_CODE,
+            ConfigContract::PARAM_IDX_ELECTOR_CODE,
+            11,
+        ] {
+            assert!(ConfigContract::is_special_critical_param(param_idx));
+        }
+        assert!(!ConfigContract::is_special_critical_param(0));
+        assert!(!ConfigContract::is_special_critical_param(34));
+    }
+
+    #[test]
+    fn vote_payload_signs_round_domain_but_keeps_compact_wire_body() {
+        const OP: u32 = 0x566f7465;
+        const SIGNED_VOTE_TAG: u32 = 0x566f7445;
+
+        let keypair = ed25519::KeyPair::from(&ed25519::SecretKey::from_bytes([0x11; 32]));
+        let proposal_hash = HashBytes::from([0x22; 32]);
+        let vset_id = HashBytes::from([0x33; 32]);
+        let context = SignatureContext::new_with_signature_domain(-239);
+        let payload = ConfigContract::create_vote_payload(
+            7,
+            3,
+            &proposal_hash,
+            &vset_id,
+            0x1020_3040_5060_7080,
+            &keypair,
+            context,
+        );
+
+        let mut cs = payload.as_slice().unwrap();
+        assert_eq!(cs.load_u32().unwrap(), OP);
+        assert_eq!(cs.load_u64().unwrap(), 7);
+        let mut signature = [0u8; 64];
+        cs.load_raw(&mut signature, 512).unwrap();
+        let mut wire_vote = [0u8; 38];
+        cs.load_raw(&mut wire_vote, 38 * 8).unwrap();
+
+        let mut signed_data = Vec::with_capacity(78);
+        signed_data.extend_from_slice(&SIGNED_VOTE_TAG.to_be_bytes());
+        signed_data.extend_from_slice(&3u16.to_be_bytes());
+        signed_data.extend_from_slice(proposal_hash.as_slice());
+        signed_data.extend_from_slice(vset_id.as_slice());
+        signed_data.extend_from_slice(&0x1020_3040_5060_7080u64.to_be_bytes());
+        assert_eq!(&wire_vote, &signed_data[..38]);
+        assert!(
+            keypair
+                .public_key
+                .verify_raw(&context.apply(&signed_data), &signature)
+        );
+
+        signed_data[77] ^= 1;
+        assert!(
+            !keypair
+                .public_key
+                .verify_raw(&context.apply(&signed_data), &signature)
+        );
+    }
+
+    #[test]
+    fn proposal_getter_tuple_accepts_absent_prev_hash_and_preserves_score_order() {
+        let proposal = ConfigProposal::from_stack_value(tycho_vm::RcStackValue::new_dyn_value(
+            tycho_vm::tuple![
+                int 123,
+                int 456,
+                int -1,
+                [int ConfigContract::PARAM_IDX_OWN_PUBKEY, null, null],
+                int 0x1122,
+                null,
+                int 77,
+                int 4,
+                int 2,
+                int 3,
+            ],
+        ))
+        .unwrap();
+
+        assert_eq!(proposal.expire_at, 123);
+        assert_eq!(proposal.instance_id, 456);
+        assert!(proposal.is_critical);
+        assert_eq!(proposal.param_idx, ConfigContract::PARAM_IDX_OWN_PUBKEY);
+        assert!(proposal.param_value.is_none());
+        assert!(proposal.prev_param_value_hash.is_none());
+        assert_eq!(proposal.voters, Vec::<u16>::new());
+        assert_eq!(proposal.weight_remaining, 77);
+        assert_eq!(proposal.rounds_remaining, 4);
+        assert_eq!(proposal.losses, 2);
+        assert_eq!(proposal.wins, 3);
     }
 }
 

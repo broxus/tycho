@@ -369,8 +369,9 @@ impl DagPointFuture {
 
         let (dependers_tx, dependers_rx) = mpsc::unbounded_channel();
         _ = dependers_tx.send(*author);
+        let first_depender = first_depender.copied();
         if let Some(depender) = first_depender {
-            _ = dependers_tx.send(*depender);
+            _ = dependers_tx.send(depender);
         }
         let (broadcast_tx, broadcast_rx) = oneshot::channel();
         let cert = Cert::default();
@@ -382,7 +383,13 @@ impl DagPointFuture {
             let download_ctx = DownloadCtx::new(&into_round_ctx, &point_id);
             let store = store.clone();
             let downloaded = downloader
-                .run(&point_id, dependers_rx, broadcast_rx, download_ctx)
+                .run(
+                    &point_id,
+                    first_depender,
+                    dependers_rx,
+                    broadcast_rx,
+                    download_ctx,
+                )
                 .await?;
             match downloaded {
                 DownloadResult::Verified(point) => {

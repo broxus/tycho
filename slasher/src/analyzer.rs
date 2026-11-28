@@ -1,4 +1,5 @@
 use anyhow::Result;
+use tycho_block_util::block::weight_threshold;
 
 use crate::storage::SlasherStorageSnapshot;
 use crate::{ParsedVset, SlasherConfig};
@@ -38,8 +39,11 @@ pub fn analyze_vset(
     let mut scores = vec![vec![Score::default(); n]; n];
     let mut observed = vec![Observed::default(); n];
 
-    let max_weight = vset.list.iter().take(n).map(|v| v.weight).sum::<u64>();
-    let weight_threshold = max_weight.saturating_mul(2) / 3 + 1;
+    let max_weight = vset.list.iter().take(n).try_fold(0u64, |sum, validator| {
+        sum.checked_add(validator.weight)
+            .ok_or_else(|| anyhow::anyhow!("validator weight overflow"))
+    })?;
+    let weight_threshold = weight_threshold(max_weight);
 
     // Build a matrix from all known block batches.
     let mut weight_per_block = Vec::with_capacity(100);
@@ -84,7 +88,9 @@ pub fn analyze_vset(
 
                 let valid_bit = block * 2 + 1;
                 if history.bits.get(valid_bit) {
-                    *total_block_weight += weight;
+                    *total_block_weight = total_block_weight
+                        .checked_add(weight)
+                        .ok_or_else(|| anyhow::anyhow!("signature weight overflow"))?;
                 }
             }
         }
@@ -95,7 +101,9 @@ pub fn analyze_vset(
                 continue;
             }
 
-            *weight += observer_weight;
+            *weight = weight
+                .checked_add(observer_weight)
+                .ok_or_else(|| anyhow::anyhow!("sample weight overflow"))?;
             if *weight >= weight_threshold {
                 observed[observer].samples += 1;
             } else {
@@ -128,7 +136,7 @@ pub fn analyze_vset(
     }
 
     // Finally reduce scores and observations into accusations.
-    let mut accusation_weights = vec![0; n];
+    let mut accusation_weights = vec![0u64; n];
     let mut rates = Vec::with_capacity(n - 1);
     for (observer, (observed, scores)) in std::iter::zip(&observed, &scores).enumerate() {
         if observed.samples < config.block_samples_threshold {
@@ -173,7 +181,9 @@ pub fn analyze_vset(
                         vset.list[observer].public_key
                     );
                 }
-                accusation_weights[other] += observer_weight;
+                accusation_weights[other] = accusation_weights[other]
+                    .checked_add(observer_weight)
+                    .ok_or_else(|| anyhow::anyhow!("accusation weight overflow"))?;
             }
         }
     }

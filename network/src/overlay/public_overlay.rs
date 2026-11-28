@@ -341,7 +341,7 @@ impl PublicOverlay {
             };
 
             tokio::task::yield_now().await;
-            if !pubkey.verify_tl(
+            if !pubkey.verify_tl_strict(
                 PublicEntryToSign {
                     overlay_id: this.overlay_id.as_bytes(),
                     peer_id: &entry.peer_id,

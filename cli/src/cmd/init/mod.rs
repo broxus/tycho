@@ -68,6 +68,10 @@ pub struct Cmd {
     #[clap(long, requires = "stake")]
     validator: bool,
 
+    /// Explicitly allow the legacy `EverWallet` binary for validator elections.
+    #[clap(long, requires = "validator")]
+    allow_legacy_wallet: bool,
+
     /// Validator stake per round.
     #[clap(long)]
     stake: Option<FpTokens>,
@@ -114,8 +118,9 @@ impl Cmd {
             let stake = self.stake.unwrap();
 
             let path = args.elections_config_path(None);
-            let (updated, simple) = prepare_elections_config(&path, stake)
-                .context("failed to prepare elections config")?;
+            let (updated, simple) =
+                prepare_elections_config(&path, stake, self.allow_legacy_wallet)
+                    .context("failed to prepare elections config")?;
             let public = simple.public_key();
 
             elections_config = Some(ElectionsConfigInfo {
@@ -252,6 +257,10 @@ struct CmdInitValidator {
     /// Validator stake per round.
     #[clap(long)]
     stake: FpTokens,
+
+    /// Explicitly allow the legacy `EverWallet` binary for validator elections.
+    #[clap(long)]
+    allow_legacy_wallet: bool,
 }
 
 impl CmdInitValidator {
@@ -259,8 +268,9 @@ impl CmdInitValidator {
         let path = args.elections_config_path(None);
         args.create_home_dir()?;
 
-        let (updated, simple) = prepare_elections_config(&path, self.stake)
-            .context("failed to prepare elections config")?;
+        let (updated, simple) =
+            prepare_elections_config(&path, self.stake, self.allow_legacy_wallet)
+                .context("failed to prepare elections config")?;
         let public = simple.public_key();
 
         print_json(serde_json::json!({
@@ -369,6 +379,7 @@ fn prepare_node_keys<P: AsRef<Path>>(path: P) -> Result<(bool, ed25519::PublicKe
 fn prepare_elections_config<P: AsRef<Path>>(
     path: P,
     stake: FpTokens,
+    allow_legacy_wallet: bool,
 ) -> Result<(bool, SimpleElectionsConfig)> {
     let mut updated = false;
     let mut simple = if path.as_ref().exists() {
@@ -382,9 +393,15 @@ fn prepare_elections_config<P: AsRef<Path>>(
 
     updated |= simple.stake != Some(stake);
     simple.stake = Some(stake);
+    if allow_legacy_wallet && !simple.legacy_wallet {
+        simple.legacy_wallet = true;
+        updated = true;
+    }
 
-    let data = serde_json::to_string_pretty(&ElectionsConfig::Simple(simple.clone()))?;
-    std::fs::write(path, data)?;
+    tycho_util::serde_helpers::save_secret_json_to_file(
+        ElectionsConfig::Simple(simple.clone()),
+        path,
+    )?;
 
     Ok((updated, simple))
 }
@@ -413,4 +430,36 @@ fn create_user_systemd_dir() -> Result<PathBuf> {
     create_dir_all(&systemd_dir)?;
 
     Ok(systemd_dir)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn generated_secret_key_files_are_owner_only() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let node_path = temp.path().join("node_keys.json");
+        let elections_path = temp.path().join("elections.json");
+        prepare_node_keys(&node_path)?;
+        prepare_elections_config(&elections_path, FpTokens(10_000_000_000), false)?;
+        for path in [&node_path, &elections_path] {
+            assert_eq!(std::fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
+        }
+
+        std::fs::set_permissions(&elections_path, std::fs::Permissions::from_mode(0o644))?;
+        let (_, simple) =
+            prepare_elections_config(&elections_path, FpTokens(10_000_000_000), false)?;
+        assert!(!simple.legacy_wallet);
+        assert_eq!(
+            std::fs::metadata(&elections_path)?.permissions().mode() & 0o777,
+            0o600
+        );
+        let (_, simple) =
+            prepare_elections_config(&elections_path, FpTokens(10_000_000_000), true)?;
+        assert!(simple.legacy_wallet);
+        Ok(())
+    }
 }

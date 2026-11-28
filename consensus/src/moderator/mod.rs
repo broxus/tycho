@@ -1,7 +1,11 @@
 pub use config::*;
+#[cfg(test)]
+pub(crate) use impl_::take_stub_reports;
 pub use impl_::*;
 pub use journal::batch::RecordBatch;
 pub use journal::event::*;
+#[cfg(test)]
+pub(crate) use journal::item::JournalAction;
 pub use journal::point_ref_count::*;
 pub use journal::record::*;
 pub use journal::record_key::RecordKey;

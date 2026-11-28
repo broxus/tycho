@@ -38,6 +38,7 @@ pub struct SimpleElectionsConfig {
     pub wallet_address: StdAddr,
     pub stake: Option<FpTokens>,
     pub stake_factor: Option<u32>,
+    pub legacy_wallet: bool,
 }
 
 impl SimpleElectionsConfig {
@@ -57,6 +58,7 @@ impl SimpleElectionsConfig {
             wallet_address: Self::compute_wallet_address(&public),
             stake,
             stake_factor,
+            legacy_wallet: false,
         }
     }
 
@@ -88,6 +90,8 @@ impl<'de> serde::Deserialize<'de> for SimpleElectionsConfig {
             stake: Option<FpTokens>,
             #[serde(default)]
             stake_factor: Option<u32>,
+            #[serde(default)]
+            legacy_wallet: bool,
         }
 
         let partial = PartialConfig::deserialize(deserializer)?;
@@ -117,6 +121,7 @@ impl<'de> serde::Deserialize<'de> for SimpleElectionsConfig {
             wallet_address,
             stake: partial.stake,
             stake_factor: partial.stake_factor,
+            legacy_wallet: partial.legacy_wallet,
         })
     }
 }
@@ -135,6 +140,7 @@ impl serde::Serialize for SimpleElectionsConfig {
             stake: Option<FpTokens>,
             #[serde(skip_serializing_if = "Option::is_none")]
             stake_factor: Option<u32>,
+            legacy_wallet: bool,
         }
 
         let public = self.public_key();
@@ -145,6 +151,7 @@ impl serde::Serialize for SimpleElectionsConfig {
             wallet_address: &self.wallet_address,
             stake: self.stake,
             stake_factor: self.stake_factor,
+            legacy_wallet: self.legacy_wallet,
         }
         .serialize(serializer)
     }

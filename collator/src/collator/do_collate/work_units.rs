@@ -243,7 +243,8 @@ impl ExecuteWu {
             .saturating_add(
                 group_gas
                     .saturating_mul(execute as u128)
-                    .saturating_div(execute_delimiter as u128),
+                    .checked_div(execute_delimiter as u128)
+                    .unwrap_or(0),
             )
             .saturating_div(threads_count as u128);
 
@@ -1477,6 +1478,18 @@ pub fn compute_scaled_pow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_execute_delimiter_does_not_panic() {
+        let mut work = ExecuteWu::default();
+        let params = WorkUnitsParamsExecute {
+            execute: 1,
+            execute_delimiter: 0,
+            subgroup_size: 1,
+            ..Default::default()
+        };
+        assert_eq!(work.append_group_exec_wu(&params, 1, 100), 0);
+    }
 
     #[test]
     fn test_compute_scaled_pow() {

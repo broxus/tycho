@@ -317,6 +317,7 @@ impl CmdRun {
                     node_secret: node_keys.as_secret(),
                     stake_per_round: self.stake.or(simple.stake).context("no stake specified")?,
                     stake_factor: self.stake_factor.or(simple.stake_factor),
+                    legacy_wallet: simple.legacy_wallet,
                 },
             };
 
@@ -397,7 +398,12 @@ impl CmdOnce {
         self.control.rt(args, move |client| async move {
             let config = client.get_blockchain_config().await?;
             let price_factor = config.compute_price_factor(true)?;
-            let wallet = Wallet::new(&client, &simple.as_secret(), config.signature_context);
+            let wallet = Wallet::new(
+                &client,
+                &simple.as_secret(),
+                config.signature_context,
+                simple.legacy_wallet,
+            )?;
 
             config.check_stake(*stake)?;
             let stake_factor = config.compute_stake_factor(stake_factor)?;
@@ -506,7 +512,12 @@ impl CmdRecover {
         self.control.rt(args, move |client| async move {
             let config = client.get_blockchain_config().await?;
             let price_factor = config.compute_price_factor(true)?;
-            let wallet = Wallet::new(&client, &simple.as_secret(), config.signature_context);
+            let wallet = Wallet::new(
+                &client,
+                &simple.as_secret(),
+                config.signature_context,
+                simple.legacy_wallet,
+            )?;
 
             // Find reward
             let (_, elector_data) = client.get_elector_data(&config.elector_addr).await?;
@@ -595,7 +606,12 @@ impl CmdWithdraw {
         self.control.rt(args, move |client| async move {
             let config = client.get_blockchain_config().await?;
             let price_factor = config.compute_price_factor(true)?;
-            let wallet = Wallet::new(&client, &simple.as_secret(), config.signature_context);
+            let wallet = Wallet::new(
+                &client,
+                &simple.as_secret(),
+                config.signature_context,
+                simple.legacy_wallet,
+            )?;
 
             let amount = match self.amount {
                 None => Amount::All,
@@ -684,21 +700,31 @@ impl CmdVote {
                 anyhow::bail!("no active proposal found with hash {}", self.hash);
             };
 
-            let validator_idx =
+            let (validator_idx, vset_id) =
                 proposal.resolve_validator_idx(&res.config.params, &node_keys.public_key)?;
-            anyhow::ensure!(!proposal.voters.contains(&validator_idx), "already voted");
+            anyhow::ensure!(
+                proposal.vset_id != vset_id || !proposal.voters.contains(&validator_idx),
+                "already voted"
+            );
 
             let query_id = tycho_util::time::now_millis();
             let payload = ConfigContract::create_vote_payload(
                 query_id,
                 validator_idx,
                 &self.hash,
+                &vset_id,
+                proposal.instance_id,
                 &node_keys,
                 res.signature_context,
             );
 
             let price_factor = res.compute_price_factor(true)?;
-            let wallet = Wallet::new(&client, &simple.as_secret(), res.signature_context);
+            let wallet = Wallet::new(
+                &client,
+                &simple.as_secret(),
+                res.signature_context,
+                simple.legacy_wallet,
+            )?;
 
             let internal = InternalMessage {
                 to: config_address,
@@ -810,11 +836,46 @@ impl ElectionsContext<'_> {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn make_test_stake_message(
+    elector_addr: &StdAddr,
+    wallet: &StdAddr,
+    node_keys: &ed25519::KeyPair,
+    election_id: u32,
+    stake: u128,
+    signature_context: SignatureContext,
+) -> (Cell, u128) {
+    let message = ElectionsContext::make_elector_message(ElectorMessage {
+        elector_addr,
+        wallet,
+        node_keys,
+        election_id,
+        stake,
+        stake_factor: 0x1_0000,
+        price_factor: 1,
+        signature_context,
+    });
+    let Amount::Exact(amount) = message.amount else {
+        unreachable!()
+    };
+    (message.payload, amount)
+}
+
+#[cfg(test)]
+pub(crate) fn make_test_recover_message(elector_addr: &StdAddr) -> (Cell, u128) {
+    let message = ElectionsContext::make_recover_msg(elector_addr, 1);
+    let Amount::Exact(amount) = message.amount else {
+        unreachable!()
+    };
+    (message.payload, amount)
+}
+
 struct SimpleValidatorParams {
     wallet_secret: ed25519::SecretKey,
     node_secret: ed25519::SecretKey,
     stake_per_round: FpTokens,
     stake_factor: Option<u32>,
+    legacy_wallet: bool,
 }
 
 impl SimpleValidatorParams {
@@ -826,7 +887,8 @@ impl SimpleValidatorParams {
             ctx.client,
             &self.wallet_secret,
             ctx.config.signature_context,
-        );
+            self.legacy_wallet,
+        )?;
 
         // Try to recover tokens
         if ctx.recover_stake
@@ -933,19 +995,28 @@ impl Wallet {
         client: &Client,
         secret: &ed25519::SecretKey,
         signature_context: SignatureContext,
-    ) -> Self {
+        allow_legacy_wallet: bool,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            allow_legacy_wallet,
+            "EverWallet has no in-tree source; set legacy_wallet=true in elections.json or pass --allow-legacy-wallet during init"
+        );
+        eprintln!(
+            "notice: selected legacy ever_wallet_code.boc (code root {})",
+            wallet::code().repr_hash()
+        );
         let address = wallet::compute_address(-1, &ed25519::PublicKey::from(secret));
 
         let secret = ed25519_dalek::SigningKey::from_bytes(secret.as_bytes());
         let public = ed25519_dalek::VerifyingKey::from(&secret);
 
-        Self {
+        Ok(Self {
             client: client.clone(),
             address,
             secret,
             public,
             signature_context,
-        }
+        })
     }
 
     async fn transfer(&self, msg: InternalMessage, params: TransferParams) -> Result<SentMessage> {

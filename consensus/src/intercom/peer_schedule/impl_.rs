@@ -82,6 +82,11 @@ impl InitPeers {
 }
 
 impl PeerSchedule {
+    #[cfg(test)]
+    pub(crate) fn resolve_for_test(&self, peer_id: &PeerId) {
+        self.write().set_resolved(peer_id);
+    }
+
     pub fn new(local_keys: Arc<KeyPair>, overlay: PrivateOverlay) -> Self {
         let local_id = PeerId::from(local_keys.public_key);
         Self(Arc::new(PeerScheduleInner {

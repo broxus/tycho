@@ -126,7 +126,7 @@ impl Signature {
     ) -> bool {
         let bytes = Self::point_raw_bytes(round, author, digest);
         match signer.as_public_key() {
-            Some(pub_key) => pub_key.verify_raw(&bytes, &self.0),
+            Some(pub_key) => pub_key.verify_raw_strict(&bytes, &self.0),
             None => false,
         }
     }

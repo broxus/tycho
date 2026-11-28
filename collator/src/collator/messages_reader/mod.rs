@@ -1175,7 +1175,7 @@ impl<'a, 'b, V: InternalMessageValue> MessagesReader<'a, 'b, V> {
         let slots_fractions = current.group_slots_fractions()?;
 
         // group limits by msgs kinds
-        let msgs_buffer_max_count = current.buffer_limit as usize;
+        let msgs_buffer_max_count = current.buffer_limit.max(1) as usize;
         let group_vert_size = (current.group_vert_size as usize).max(1);
         let group_limit = current.group_limit as usize;
 
@@ -1189,8 +1189,10 @@ impl<'a, 'b, V: InternalMessageValue> MessagesReader<'a, 'b, V> {
         const ADDITIONAL_EXTERNALS_COUNT: usize = 0;
 
         // internals: normal partition 0: 80% of `group_limit`, but min 1
-        let par_0_slots_fraction =
-            slots_fractions.get(&MAIN_PARTITION_ID).cloned().unwrap() as usize;
+        let par_0_slots_fraction = slots_fractions
+            .get(&MAIN_PARTITION_ID)
+            .context("missing main partition slot fraction")?
+            .to_owned() as usize;
         internals_buffer_limits_by_partitions.insert(MAIN_PARTITION_ID, MessagesBufferLimits {
             max_count: msgs_buffer_max_count,
             slots_count: group_limit
@@ -1207,7 +1209,10 @@ impl<'a, 'b, V: InternalMessageValue> MessagesReader<'a, 'b, V> {
         });
 
         // internals: low-priority partition 1: 10%, but min 1
-        let par_1_slots_fraction = slots_fractions.get(&LP_PARTITION_ID).cloned().unwrap() as usize;
+        let par_1_slots_fraction = slots_fractions
+            .get(&LP_PARTITION_ID)
+            .context("missing low-priority partition slot fraction")?
+            .to_owned() as usize;
         internals_buffer_limits_by_partitions.insert(LP_PARTITION_ID, MessagesBufferLimits {
             max_count: msgs_buffer_max_count,
             slots_count: group_limit

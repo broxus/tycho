@@ -20,6 +20,8 @@ struct PoAData {
     ///
     /// uint256 (validator address) => `Unit`.
     whitelist: dict
+    /// Set by the manager on the first whitelist update, including an empty list.
+    whitelistEnabled: bool
 }
 
 //
@@ -115,6 +117,10 @@ fun onInternalMessage(in: InMessage) {
     }
 }
 
+fun onBouncedMessage(in: InMessageBounced) {
+    processBouncedVsetUpdate<PoAData>(in.senderAddress, in.bouncedBody);
+}
+
 //
 // === Code upgrade handler ===
 //
@@ -126,12 +132,25 @@ fun onInternalMessage(in: InMessage) {
 @method_id(1666)
 fun afterCodeUpgrade(source: address, _args: slice, queryId: int) {
     var oldData = contract.getData().beginParse().getFirstAny<Storage<()>>();
+    var oldState = contract.getData().beginParse();
+    oldState.loadAny<Storage<()>>();
+    var poaData = PoAData {
+        whitelist: null,
+        whitelistEnabled: false
+    };
+    // Preserve policy when a PoA elector is upgraded again with arguments.
+    if (oldState.remainingBitsCount() == 2) {
+        poaData = oldState.loadAny<PoAData>();
+    } else if (oldState.remainingBitsCount() == 1) {
+        // Legacy PoA data has a dictionary but no enabled bit. Fail closed
+        // when upgrading an empty list; the manager can populate it.
+        poaData.whitelist = oldState.loadDict();
+        poaData.whitelistEnabled = true;
+    }
 
     var newData = beginCell() //
         .storeSlice(oldData)
-        .storeAny(PoAData {
-        whitelist: null
-    })
+        .storeAny(poaData)
         .endCell();
     contract.setData(newData);
 
@@ -143,7 +162,7 @@ fun afterCodeUpgrade(source: address, _args: slice, queryId: int) {
 //
 fun canParticipateInElection(source: address): bool {
     val data = lazy Storage<PoAData>.load();
-    if (data.customData.whitelist == null) {
+    if (!data.customData.whitelistEnabled) {
         return true;
     }
 
@@ -182,6 +201,7 @@ fun manageWhitelist(source: address, body: slice, add: bool): bool {
     } else {
         data.customData.whitelist.sDictDelete(WHITELIST_KEY_LEN, whitelistedAddr);
     }
+    data.customData.whitelistEnabled = true;
     data.save();
     return true;
 }

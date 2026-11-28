@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::num::NonZeroU16;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
@@ -26,7 +27,10 @@ use tycho_types::models::{
 };
 use tycho_util::{FastDashMap, FastHashMap, FastHashSet};
 
-use super::{BlockSeqno, CollationManager, DetectNextCollationStepContext};
+use super::{
+    ActionAfterCancel, BlockSeqno, CollationManager, DetectNextCollationStepContext,
+    HandledBlockFromBcCtx, ProcessMcStateUpdateMode, last_master_block_id,
+};
 use crate::collator::{
     CollatorStdImplFactory, ForceMasterCollation, ShardDescriptionExt as _, TestInternalMessage,
     TestMessageFactory,
@@ -53,13 +57,337 @@ use crate::types::processed_upto::{
     find_min_processed_to_by_shards,
 };
 use crate::types::{
-    BlockCandidate, BlockStuffForSync, CollatorConfig, ProcessedTo, ShardDescriptionShort,
+    BlockCandidate, BlockStuffForSync, CollatorConfig, McData, ProcessedTo, ShardDescriptionShort,
     ShardDescriptionShortExt as _, ShardHashesExt, ShardIdentExt, TopBlockId, TopBlockIdUpdated,
 };
 use crate::validator::{
     AddSession, ValidationComplete, ValidationSessionId, ValidationStatus, Validator,
     ValidatorStdImpl,
 };
+
+#[test]
+fn last_master_block_is_selected_in_all_batch_shapes() {
+    let id = |seqno| BlockId {
+        shard: ShardIdent::MASTERCHAIN,
+        seqno,
+        ..Default::default()
+    };
+    let k = id(10);
+    for batch in [vec![k], vec![k, id(11)], vec![id(9), k, id(11)]] {
+        let expected = *batch.last().unwrap();
+        assert_eq!(
+            last_master_block_id(batch.iter()),
+            Some(expected),
+            "batch={batch:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn locally_collated_key_block_keeps_tasks_in_received_batch() -> Result<()> {
+    check_key_block_received_batches(true).await
+}
+
+#[tokio::test]
+async fn received_key_block_sync_resumes_from_last_batch_state() -> Result<()> {
+    check_key_block_received_batches(false).await
+}
+
+async fn check_key_block_received_batches(locally_collated: bool) -> Result<()> {
+    let mut single_block_sessions = None;
+    let mut single_block_collators = None;
+    for batch_seqnos in [vec![2], vec![2, 3], vec![1, 2, 3]] {
+        let batched = run_key_block_case(&batch_seqnos, locally_collated, false).await?;
+        let sequential = run_key_block_case(&batch_seqnos, locally_collated, true).await?;
+        assert_eq!(
+            batched.sessions, sequential.sessions,
+            "batch={batch_seqnos:?}"
+        );
+        assert_eq!(
+            batched.collators, sequential.collators,
+            "batch={batch_seqnos:?}"
+        );
+        assert_eq!(
+            batched.delayed_mc_state_update_pending, sequential.delayed_mc_state_update_pending,
+            "batch={batch_seqnos:?}"
+        );
+        assert_eq!(
+            batched.last_processed_mc_block_id.map(|id| id.seqno),
+            Some(if locally_collated {
+                2
+            } else {
+                *batch_seqnos.last().unwrap()
+            })
+        );
+        assert_eq!(
+            sequential.last_processed_mc_block_id.map(|id| id.seqno),
+            Some(2)
+        );
+        if let Some(expected) = &single_block_sessions {
+            assert_eq!(&batched.sessions, expected, "batch={batch_seqnos:?}");
+            assert_eq!(&batched.collators, single_block_collators.as_ref().unwrap());
+        } else {
+            single_block_sessions = Some(batched.sessions);
+            single_block_collators = Some(batched.collators);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct KeyBlockCaseOutcome {
+    sessions: BTreeMap<ShardIdent, ValidationSessionId>,
+    collators: BTreeMap<ShardIdent, super::CollatorState>,
+    last_processed_mc_block_id: Option<BlockId>,
+    delayed_mc_state_update_pending: bool,
+}
+
+async fn run_key_block_case(
+    batch_seqnos: &[u32],
+    locally_collated: bool,
+    sequential: bool,
+) -> Result<KeyBlockCaseOutcome> {
+    let (mq_adapter, _queue_dir) = create_test_queue_adapter::<EnqueuedMessage>().await?;
+    let state_adapter = Arc::new(TestStateNodeAdapter::default());
+    let shard = ShardIdent::new_full(0);
+    let mut blocks = TestAdapter {
+        state_adapter: state_adapter.clone(),
+        mq_adapter: mq_adapter.clone(),
+        msgs_factory: TestMessageFactory::new(BTreeMap::new(), |info, cell| EnqueuedMessage {
+            info,
+            cell,
+        }),
+        blocks_cache: BlocksCache::new(&Default::default()),
+        account_lt: 0,
+        transfers_wallets: BTreeMap::new(),
+        processed_to_stuff: TestProcessedToStuff::new(shard),
+        last_sc_block_id: BlockId {
+            shard,
+            ..Default::default()
+        },
+        last_mc_block_id: BlockId {
+            shard: ShardIdent::MASTERCHAIN,
+            ..Default::default()
+        },
+        last_sc_blocks: BTreeMap::new(),
+        last_mc_blocks: BTreeMap::new(),
+    };
+    let (fixture_storage, _fixture_dir) = crate::test_utils::prepare_test_storage().await?;
+    let fixture_id = include_str!("../../../../test/data/first_block_id.txt")
+        .trim()
+        .parse::<BlockId>()?;
+    let fixture_config = fixture_storage
+        .shard_state_storage()
+        .load_state(fixture_id.seqno, &fixture_id)
+        .await?
+        .state_extra()?
+        .config
+        .clone();
+    let mut key_config = fixture_config.clone();
+    let mut consensus_config = key_config.get_consensus_config()?;
+    consensus_config.clock_skew_millis =
+        NonZeroU16::new(consensus_config.clock_skew_millis.get() + 1).unwrap();
+    key_config.set_consensus_config(&consensus_config)?;
+    assert_ne!(fixture_config, key_config);
+
+    let sc = blocks.gen_shard_block(
+        shard,
+        1,
+        (blocks.last_sc_block_id, 0),
+        (blocks.last_mc_block_id, 0),
+        0,
+    );
+    let sc = blocks.store_as_candidate(sc).block_stuff;
+    let mut mc1 =
+        blocks.gen_master_block(1, (blocks.last_mc_block_id, 0), &sc.data, true, false, 0);
+    set_created_mc_config(&mut mc1, &fixture_config, (0, 0), &state_adapter)?;
+    blocks
+        .store_as_received(mc1.block_stuff.id(), mc1.clone())
+        .await;
+
+    let mut mc2 = blocks.gen_master_block(
+        2,
+        mc1.block_stuff.prev_block_info(),
+        &sc.data,
+        false,
+        true,
+        0,
+    );
+    set_created_mc_config(&mut mc2, &key_config, (1, 1), &state_adapter)?;
+    if locally_collated {
+        blocks.store_as_candidate(mc2.clone());
+    } else {
+        blocks.save_last_info(&mc2.block_stuff);
+    }
+    let mut mc3 = blocks.gen_master_block(
+        3,
+        mc2.block_stuff.prev_block_info(),
+        &sc.data,
+        false,
+        false,
+        0,
+    );
+    set_created_mc_config(&mut mc3, &key_config, (1, 1), &state_adapter)?;
+
+    let delayed = if locally_collated {
+        Some(McData::load_from_state(
+            &mc2.state_stuff,
+            None,
+            Default::default(),
+        )?)
+    } else {
+        None
+    };
+
+    let manager = Arc::new(CleanupTestCollationManager {
+        keypair: Arc::new(KeyPair::from(&SecretKey::from_bytes([7; 32]))),
+        config: Arc::new(CollatorConfig::default()),
+        state_node_adapter: state_adapter,
+        state_event_receiver: Mutex::new(None),
+        mpool_adapter: MempoolAdapterStubImpl::with_stub_externals(None),
+        mq_adapter,
+        collator_factory: CollatorStdImplFactory {
+            wu_tuner_event_sender: None,
+        },
+        validator: Arc::new(NoopValidator),
+        cancel_validation_runner: Default::default(),
+        active_collation_sessions: Default::default(),
+        active_collators: Default::default(),
+        blocks_cache: blocks.blocks_cache.clone(),
+        last_processed_mc_block_id: Default::default(),
+        collation_sync_state: Default::default(),
+        validator_set_cache: Default::default(),
+        mempool_config_override: None,
+        delayed_mc_state_update: Arc::new(Mutex::new(delayed)),
+    });
+    manager
+        .collation_sync_state
+        .lock()
+        .last_synced_to_mc_block_id = Some(*mc1.block_stuff.id());
+
+    let batch = batch_seqnos
+        .iter()
+        .map(|seqno| match seqno {
+            1 => received_ctx(&mc1),
+            2 => received_ctx(&mc2),
+            3 => received_ctx(&mc3),
+            _ => unreachable!(),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let batches = if sequential {
+        batch.into_iter().map(|ctx| vec![ctx]).collect::<Vec<_>>()
+    } else {
+        vec![batch]
+    };
+    let mut handled_key_block = false;
+    for next_batch in batches {
+        let contains_key_block = next_batch.iter().any(|ctx| ctx.state.block_id().seqno == 2);
+        let last = *next_batch.last().unwrap().state.block_id();
+        manager.update_last_received_mc_block_seqno(&last);
+        let result = manager.handle_blocks_from_bc_batch(next_batch).await?;
+        if locally_collated && contains_key_block {
+            assert!(!result.collator_tasks.is_empty(), "batch={batch_seqnos:?}");
+            assert_eq!(
+                *manager.last_processed_mc_block_id.lock(),
+                Some(*mc2.block_stuff.id())
+            );
+            assert!(manager.delayed_mc_state_update.lock().is_none());
+            handled_key_block = true;
+        }
+        if let Some(action) = result.cancel_action {
+            if contains_key_block && !locally_collated {
+                let ActionAfterCancel::SyncToAppliedMcBlock {
+                    trigger_block_id_short,
+                    applied_range,
+                    process_state_update_mode,
+                    ..
+                } = &action
+                else {
+                    panic!("key block must request sync: batch={batch_seqnos:?}");
+                };
+                assert_eq!(trigger_block_id_short.seqno, last.seqno);
+                assert_eq!(applied_range.unwrap().1, last.seqno);
+                assert!(matches!(
+                    process_state_update_mode,
+                    ProcessMcStateUpdateMode::StartCollation { .. }
+                ));
+                handled_key_block = true;
+            }
+            let tasks = manager.handle_collation_cancel_action(action).await?;
+            if contains_key_block && !locally_collated {
+                assert!(!tasks.is_empty(), "batch={batch_seqnos:?}");
+                assert_eq!(*manager.last_processed_mc_block_id.lock(), Some(last));
+                assert!(!manager.active_collators.is_empty());
+                assert!(
+                    manager
+                        .active_collators
+                        .iter()
+                        .all(|entry| entry.state != super::CollatorState::Waiting)
+                );
+            }
+        }
+    }
+    assert!(handled_key_block, "batch={batch_seqnos:?}");
+
+    let sessions = manager
+        .active_collation_sessions
+        .read()
+        .iter()
+        .map(|(shard, session)| (*shard, session.get_validation_session_id()))
+        .collect::<BTreeMap<_, _>>();
+    assert!(sessions.values().all(|session_id| *session_id == (1, 1)));
+    let collators = manager
+        .active_collators
+        .iter()
+        .map(|entry| (*entry.key(), entry.state))
+        .collect::<BTreeMap<_, _>>();
+    assert!(!sessions.is_empty());
+    assert!(!collators.is_empty());
+    Ok(KeyBlockCaseOutcome {
+        sessions,
+        collators,
+        last_processed_mc_block_id: *manager.last_processed_mc_block_id.lock(),
+        delayed_mc_state_update_pending: manager.delayed_mc_state_update.lock().is_some(),
+    })
+}
+
+fn received_ctx(block: &CreatedBlockInfo<EnqueuedMessage>) -> Result<HandledBlockFromBcCtx> {
+    Ok(HandledBlockFromBcCtx {
+        mc_block_id: *block.block_stuff.id(),
+        state: block.state_stuff.clone(),
+        processed_upto: block.state_stuff.state().processed_upto.load()?,
+    })
+}
+
+fn set_created_mc_config(
+    block: &mut CreatedBlockInfo<EnqueuedMessage>,
+    config: &BlockchainConfig,
+    session_id: ValidationSessionId,
+    adapter: &TestStateNodeAdapter,
+) -> Result<()> {
+    let id = *block.block_stuff.id();
+    let mut state = block.state_stuff.state().clone();
+    let mut extra = state.load_custom()?.unwrap();
+    extra.config = config.clone();
+    extra.validator_info.catchain_seqno = session_id.0;
+    extra.consensus_info.vset_switch_round = session_id.1;
+    state.custom = Some(Lazy::new(&extra)?);
+    let root = CellBuilder::build_from(&state)?;
+    block.state_stuff = ShardStateStuff::from_state_and_root(
+        &id,
+        Box::new(state),
+        root,
+        block.state_stuff.ref_mc_state_handle().clone(),
+    )?;
+    adapter
+        .storage
+        .get_mut(&id.shard)
+        .unwrap()
+        .get_mut(&id.seqno)
+        .unwrap()
+        .0 = block.state_stuff.clone();
+    Ok(())
+}
 
 #[test]
 fn test_detect_next_collation_step() {
@@ -1945,6 +2273,48 @@ async fn test_should_not_sync_without_applied_range_after_known_sync() {
 
 #[tokio::test]
 async fn test_queue_restore_on_sync() {
+    Box::pin(run_queue_restore_on_sync(false, false)).await;
+}
+
+#[tokio::test]
+async fn test_queue_restore_requires_all_relevant_top_frontiers() {
+    Box::pin(run_queue_restore_on_sync(true, false)).await;
+}
+
+#[tokio::test]
+async fn queue_restore_after_restart_with_gc_pruned_history() {
+    Box::pin(run_queue_restore_on_sync(true, true)).await;
+}
+
+#[tokio::test]
+async fn queue_restore_tolerates_gc_pruned_predecessor_metadata() -> Result<()> {
+    let (mq_adapter, _tmp_dir) = create_test_queue_adapter::<EnqueuedMessage>().await?;
+    let state_adapter = Arc::new(TestStateNodeAdapter::default());
+    let blocks_cache = BlocksCache::new(&Default::default());
+    let shard = ShardIdent::new_full(0);
+    let old_block = BlockId {
+        shard,
+        seqno: 1,
+        ..Default::default()
+    };
+
+    let result = TestCollationManager::restore_queue(RestoreQueueContext {
+        blocks_cache: &blocks_cache,
+        state_node_adapter: state_adapter,
+        mq_adapter,
+        from_mc_block_seqno: 1,
+        min_processed_to_by_shards: BTreeMap::from([(shard, QueueKey::MIN)]),
+        before_tail_block_ids: BTreeMap::from([(shard, (None, vec![old_block]))]),
+        queue_diffs_applied_to_top_blocks: Default::default(),
+        slowdown_restore_queue_ms: None,
+    })
+    .await?;
+    assert!(result.last_mc_state.is_none());
+    assert!(result.applied_diffs_ids.is_empty());
+    Ok(())
+}
+
+async fn run_queue_restore_on_sync(omit_shard_master_frontier: bool, prune_early_blocks: bool) {
     try_init_test_tracing(tracing_subscriber::filter::LevelFilter::TRACE);
 
     //---------
@@ -2257,6 +2627,12 @@ async fn test_queue_restore_on_sync() {
         .processed_to_stuff
         .set_processed_to(shard, test_adapter.last_mc_blocks.get(&1).unwrap());
 
+    if omit_shard_master_frontier {
+        test_adapter
+            .processed_to_stuff
+            .remove_sc_processed_to(ShardIdent::MASTERCHAIN);
+    }
+
     let next_mc_block_id = BlockId {
         seqno: last_mc_block_stuff.data.id().seqno + 1,
         ..Default::default()
@@ -2276,6 +2652,12 @@ async fn test_queue_restore_on_sync() {
     } = test_adapter
         .store_as_received(&next_mc_block_id, generated_block_info)
         .await;
+
+    if omit_shard_master_frontier {
+        test_adapter
+            .processed_to_stuff
+            .set_processed_to(shard, test_adapter.last_mc_blocks.get(&1).unwrap());
+    }
 
     // master processed to shard block 04, and master block 02
     test_adapter.processed_to_stuff.set_processed_to(
@@ -2334,6 +2716,12 @@ async fn test_queue_restore_on_sync() {
         .processed_to_stuff
         .set_processed_to(shard, test_adapter.last_mc_blocks.get(&2).unwrap());
 
+    if omit_shard_master_frontier {
+        test_adapter
+            .processed_to_stuff
+            .remove_sc_processed_to(ShardIdent::MASTERCHAIN);
+    }
+
     // receive shard block 05
     let generated_block_info = test_adapter.gen_shard_block(
         shard,
@@ -2353,6 +2741,12 @@ async fn test_queue_restore_on_sync() {
     } = test_adapter
         .store_as_received(&next_mc_block_id, generated_block_info)
         .await;
+
+    if omit_shard_master_frontier {
+        test_adapter
+            .processed_to_stuff
+            .set_processed_to(shard, test_adapter.last_mc_blocks.get(&2).unwrap());
+    }
 
     // master processed to shard block 05, and master block 03
     test_adapter.processed_to_stuff.set_processed_to(
@@ -2391,6 +2785,12 @@ async fn test_queue_restore_on_sync() {
         .processed_to_stuff
         .set_processed_to(shard, test_adapter.last_mc_blocks.get(&4).unwrap());
 
+    if omit_shard_master_frontier {
+        test_adapter
+            .processed_to_stuff
+            .remove_sc_processed_to(ShardIdent::MASTERCHAIN);
+    }
+
     // receive shard block 06
     let generated_block_info = test_adapter.gen_shard_block(
         shard,
@@ -2410,6 +2810,12 @@ async fn test_queue_restore_on_sync() {
     } = test_adapter
         .store_as_received(&next_mc_block_id, generated_block_info)
         .await;
+
+    if omit_shard_master_frontier {
+        test_adapter
+            .processed_to_stuff
+            .set_processed_to(shard, test_adapter.last_mc_blocks.get(&4).unwrap());
+    }
 
     // master processed to shard block 05, and master block 03
     test_adapter.processed_to_stuff.set_processed_to(
@@ -2439,6 +2845,40 @@ async fn test_queue_restore_on_sync() {
         .store_as_received(&mc_block_id_5, generated_block_info)
         .await;
 
+    if prune_early_blocks {
+        // Restart from the persisted queue at MC 2 after GC removes older blocks.
+        let old_shard_block_id = test_adapter.last_sc_blocks.get(&3).unwrap().id();
+        assert!(
+            test_adapter
+                .mq_adapter
+                .is_diff_exists(&old_shard_block_id.as_short_id())
+                .unwrap(),
+            "the pruned block's diff must be persisted"
+        );
+        *test_adapter.state_adapter.init_block_id.lock() =
+            Some(*test_adapter.last_mc_blocks.get(&2).unwrap().id());
+        test_adapter
+            .state_adapter
+            .storage
+            .get_mut(&shard)
+            .unwrap()
+            .retain(|seqno, _| *seqno > 3);
+        test_adapter
+            .state_adapter
+            .storage
+            .get_mut(&ShardIdent::MASTERCHAIN)
+            .unwrap()
+            .retain(|seqno, _| *seqno >= 2);
+        assert!(
+            test_adapter
+                .state_adapter
+                .get_ref_by_mc_seqno(test_adapter.last_sc_blocks.get(&3).unwrap().id())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     // restore queue in case of sync
     tracing::trace!("queue restore - case 02");
     let first_applied_mc_block_key = test_adapter
@@ -2467,8 +2907,36 @@ async fn test_queue_restore_on_sync() {
         "all_shards_processed_to_by_partitions: {:?}",
         all_shards_processed_to_by_partitions,
     );
+    if omit_shard_master_frontier {
+        let (_, shard_frontiers) = all_shards_processed_to_by_partitions
+            .get(&shard)
+            .expect("authenticated destination top must be present");
+        assert!(
+            shard_frontiers
+                .values()
+                .all(|partition| !partition.contains_key(&ShardIdent::MASTERCHAIN)),
+            "negative control requires every destination-top partition to omit the masterchain source"
+        );
+
+        let (_, master_frontiers) = all_shards_processed_to_by_partitions
+            .get(&ShardIdent::MASTERCHAIN)
+            .expect("authenticated master top must be present");
+        assert!(
+            master_frontiers
+                .values()
+                .all(|partition| partition.contains_key(&ShardIdent::MASTERCHAIN)),
+            "master top must contribute the higher present-only frontier"
+        );
+    }
     let min_processed_to_by_shards =
         find_min_processed_to_by_shards(&all_shards_processed_to_by_partitions);
+    if prune_early_blocks {
+        assert_eq!(
+            min_processed_to_by_shards.get(&ShardIdent::MASTERCHAIN),
+            Some(&QueueKey::MIN),
+            "missing source contribution must produce the default frontier"
+        );
+    }
     tracing::trace!(
         "min_processed_to_by_shards: {:?}",
         min_processed_to_by_shards,
@@ -2477,6 +2945,13 @@ async fn test_queue_restore_on_sync() {
         .blocks_cache
         .read_before_tail_ids_of_mc_block(&first_applied_mc_block_key)
         .unwrap();
+    if prune_early_blocks {
+        assert!(
+            before_tail_block_ids
+                .values()
+                .any(|(_, ids)| ids.iter().any(|id| { id.shard == shard && id.seqno == 3 }))
+        );
+    }
     tracing::trace!("before_tail_block_ids: {:?}", before_tail_block_ids);
     let queue_diffs_applied_to_mc_block_id = *test_adapter.last_mc_blocks.get(&2).unwrap().id();
     let queue_diffs_applied_to_top_blocks = TestCollationManager::get_top_blocks_seqno(
@@ -2497,11 +2972,23 @@ async fn test_queue_restore_on_sync() {
         from_mc_block_seqno: first_applied_mc_block_key.seqno,
         min_processed_to_by_shards,
         before_tail_block_ids,
-        queue_diffs_applied_to_top_blocks: queue_diffs_applied_to_top_blocks.unwrap_or_default(),
+        queue_diffs_applied_to_top_blocks: if prune_early_blocks {
+            Default::default()
+        } else {
+            queue_diffs_applied_to_top_blocks.unwrap_or_default()
+        },
         slowdown_restore_queue_ms: None,
     })
     .await
     .unwrap();
+
+    if prune_early_blocks {
+        assert!(
+            queue_restore_res.last_mc_state.is_some(),
+            "restore cancelled after GC"
+        );
+        return;
+    }
 
     assert!(
         !queue_restore_res
@@ -2528,11 +3015,20 @@ async fn test_queue_restore_on_sync() {
             .applied_diffs_ids
             .contains(test_adapter.last_sc_blocks.get(&6).unwrap().id())
     );
-    assert!(
-        !queue_restore_res
-            .applied_diffs_ids
-            .contains(test_adapter.last_mc_blocks.get(&3).unwrap().id())
-    );
+    if omit_shard_master_frontier {
+        assert!(
+            queue_restore_res
+                .applied_diffs_ids
+                .contains(test_adapter.last_mc_blocks.get(&3).unwrap().id()),
+            "a masterchain diff cannot be skipped while an authenticated destination top lacks the masterchain processed_upto contribution"
+        );
+    } else {
+        assert!(
+            !queue_restore_res
+                .applied_diffs_ids
+                .contains(test_adapter.last_mc_blocks.get(&3).unwrap().id())
+        );
+    }
     assert!(
         queue_restore_res
             .applied_diffs_ids
@@ -4100,6 +4596,12 @@ impl TestProcessedToStuff {
         }
     }
 
+    fn remove_sc_processed_to(&mut self, source: ShardIdent) {
+        for partition_processed_to in self.sc_processed_to_info.values_mut() {
+            partition_processed_to.remove(&source);
+        }
+    }
+
     fn get_min_processed_to_from(
         processed_to_info: &FastHashMap<
             QueuePartitionIdx,
@@ -4512,6 +5014,7 @@ struct TestStateNodeAdapter {
     >,
     mcstate_tracker: MinRefMcStateTracker,
     zerostate_id: ZerostateId,
+    init_block_id: Mutex<Option<BlockId>>,
 
     watch_last_mc_block_id: watch::Sender<Option<BlockId>>,
 }
@@ -4522,6 +5025,7 @@ impl Default for TestStateNodeAdapter {
             storage: Default::default(),
             mcstate_tracker: MinRefMcStateTracker::new(),
             zerostate_id: ZerostateId::default(),
+            init_block_id: Mutex::new(None),
             watch_last_mc_block_id: watch::channel(None).0,
         }
     }
@@ -4813,12 +5317,12 @@ impl StateNodeAdapter for TestStateNodeAdapter {
     }
 
     fn load_init_block_id(&self) -> Option<BlockId> {
-        Some(BlockId {
+        (*self.init_block_id.lock()).or(Some(BlockId {
             shard: ShardIdent::MASTERCHAIN,
             seqno: 0,
             root_hash: HashBytes::default(),
             file_hash: HashBytes::default(),
-        })
+        }))
     }
 
     async fn get_ref_by_mc_seqno(&self, block_id: &BlockId) -> Result<Option<BlockSeqno>> {

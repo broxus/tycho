@@ -69,6 +69,38 @@ struct (0x36) ConfigProposalSetup {
     cellPrice: uint32
 }
 
+/// Reject malformed or unwinnable voting rules before they enter config.
+fun isValidVotingSetup(value: cell): bool {
+    var root = value.beginParse();
+    val (rootBits, rootRefs) = root.remainingBitsAndRefsCount();
+    if (rootBits != 8 || rootRefs != 2 || root.loadUint(8) != 0x91) {
+        return false;
+    }
+    val normal = root.loadRef();
+    val critical = root.loadRef();
+    root.assertEnd();
+    val electedFor = ValidatorSetTimingsConfig.load().electedFor;
+    return isValidProposalSetup(normal, electedFor)
+        && isValidProposalSetup(critical, electedFor);
+}
+
+fun isValidProposalSetup(value: cell, electedFor: int): bool {
+    var cs = value.beginParse();
+    val (bits, refs) = cs.remainingBitsAndRefsCount();
+    if (bits != 168 || refs != 0 || cs.preloadUint(8) != 0x36) {
+        return false;
+    }
+    val setup = ConfigProposalSetup.fromCell(value);
+    return setup.minTotalRounds > 0
+        && setup.minTotalRounds <= setup.maxTotalRounds
+        && setup.minWins > 0
+        && setup.minWins <= setup.maxTotalRounds
+        && setup.maxLosses < setup.maxTotalRounds
+        && setup.minStoreSec > 0
+        && setup.minStoreSec <= setup.maxStoreSec
+        && setup.maxStoreSec >= setup.minWins * electedFor;
+}
+
 // === Validator set params ===
 const PARAM_IDX_VSET_TIMINGS = 15
 

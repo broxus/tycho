@@ -8,14 +8,14 @@ use tycho_util::metrics::HistogramGuard;
 
 use crate::dag::DagHead;
 use crate::effects::{AltFormat, Ctx, RoundCtx};
-use crate::engine::round_watch::{Consensus, RoundWatch};
+use crate::engine::round_watch::{Consensus, RoundWatch, TopKnownAnchor};
 use crate::intercom::broadcast::Signer;
 use crate::intercom::core::bcast_rate_limit::BcastReceiverLimits;
 use crate::intercom::core::download_rate_limit::UploaderLimits;
 use crate::intercom::core::query::request::{
     QueryRequest, QueryRequestMedium, QueryRequestRaw, QueryRequestTag,
 };
-use crate::intercom::core::query::response::QueryResponse;
+use crate::intercom::core::query::response::{DownloadResponse, QueryResponse};
 use crate::intercom::{BroadcastFilter, Downloader, PeerSchedule, Uploader};
 use crate::models::Point;
 use crate::moderator::{JournalNetworkEvent, Moderator};
@@ -40,8 +40,7 @@ struct ResponderState {
     consensus_round: RoundWatch<Consensus>,
     peer_schedule: PeerSchedule,
     downloader: Downloader,
-    #[cfg(feature = "mock-feedback")]
-    top_known_anchor: RoundWatch<crate::engine::round_watch::TopKnownAnchor>,
+    top_known_anchor: RoundWatch<TopKnownAnchor>,
 }
 
 impl Responder {
@@ -55,9 +54,7 @@ impl Responder {
         downloader: &Downloader,
         head: &DagHead,
         round_ctx: &RoundCtx,
-        #[cfg(feature = "mock-feedback")] top_known_anchor: &RoundWatch<
-            crate::engine::round_watch::TopKnownAnchor,
-        >,
+        top_known_anchor: &RoundWatch<TopKnownAnchor>,
     ) {
         let state = ResponderState {
             broadcast_filter: BroadcastFilter::default(),
@@ -68,7 +65,6 @@ impl Responder {
             consensus_round: consensus_round.clone(),
             peer_schedule: peer_schedule.clone(),
             downloader: downloader.clone(),
-            #[cfg(feature = "mock-feedback")]
             top_known_anchor: top_known_anchor.clone(),
         };
         let old = self.0.swap(Some(Arc::new(ResponderInner {
@@ -181,7 +177,7 @@ impl ResponderInner {
                 tracing::warn!(
                     ?tag,
                     peer_id = display(peer_id.alt()),
-                    "concurrent queries soft limit reached",
+                    "query soft limit reached",
                 );
                 response.set_soft_limited();
                 return None;
@@ -280,6 +276,8 @@ impl ResponderInner {
                     &state.downloader,
                     head,
                     round_ctx,
+                    state.top_known_anchor.get(),
+                    &state.moderator,
                 );
                 // notify Collector after max consensus round is updated
                 if reached_threshold && state.consensus_round.set_max(round) {
@@ -296,8 +294,8 @@ impl ResponderInner {
                 head,
                 round_ctx,
             )),
-            QueryRequest::Download(point_id) => response.download(
-                Uploader::find(
+            QueryRequest::Download(point_id) => {
+                let found = Uploader::find(
                     peer_id,
                     point_id,
                     &state.store,
@@ -305,8 +303,19 @@ impl ResponderInner {
                     head,
                     round_ctx,
                 )
-                .await,
-            ),
+                .await;
+                let found = match found {
+                    DownloadResponse::Defined(bytes)
+                        if !state
+                            .upload_rate_limit
+                            .try_charge_bytes(peer_id, bytes.len()) =>
+                    {
+                        DownloadResponse::TryLater
+                    }
+                    other => other,
+                };
+                response.download(found)
+            }
         })
     }
 }

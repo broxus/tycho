@@ -920,3 +920,111 @@ async fn persistent_queue_state_read_write() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn persistent_queue_state_chunk_boundaries() -> Result<()> {
+    // The byte limit can split a BOC before the root-count limit. The TL chunk
+    // count must describe the chunks actually written in either case.
+    for (message_count, body_depth) in [
+        (1, 0),
+        (3_500, 20),
+        (3_800, 20),
+        (3_900, 20),
+        (4_200, 20),
+        (5_000, 20),
+        (9_999, 0),
+        (10_000, 0),
+        (10_001, 0),
+    ] {
+        let temp_dir = tempfile::tempdir()?;
+        let states_dir = Dir::new(temp_dir.path())?;
+        let shard = ShardIdent::MASTERCHAIN;
+        let block_id = BlockId {
+            shard,
+            seqno: 1,
+            root_hash: HashBytes::ZERO,
+            file_hash: HashBytes::ZERO,
+        };
+
+        let mut messages = Vec::with_capacity(message_count);
+        for i in 0..message_count {
+            let mut body = Cell::default();
+            for depth in 0..body_depth {
+                let mut builder = CellBuilder::new();
+                builder.store_u32(i as u32)?;
+                builder.store_u32(depth)?;
+                builder.store_raw(&[depth as u8; 114], 114 * 8)?;
+                builder.store_reference(body)?;
+                body = builder.build()?;
+            }
+            let message = Message {
+                info: MsgInfo::Int(IntMsgInfo {
+                    created_lt: i as u64,
+                    ..Default::default()
+                }),
+                init: None,
+                body: body.as_slice()?,
+                layout: None,
+            };
+            let cell = CellBuilder::build_from(message)?;
+            messages.push((
+                *cell.repr_hash(),
+                CurrencyCollection::ZERO,
+                OutMsg::New(OutMsgNew {
+                    out_msg_envelope: Lazy::new(&MsgEnvelope {
+                        cur_addr: IntermediateAddr::FULL_SRC_SAME_WORKCHAIN,
+                        next_addr: IntermediateAddr::FULL_DEST_SAME_WORKCHAIN,
+                        fwd_fee_remaining: Tokens::ZERO,
+                        message: Lazy::from_raw(cell)?,
+                    })?,
+                    transaction: Lazy::from_raw(Cell::default())?,
+                }),
+            ));
+        }
+        messages.sort_unstable_by_key(|(hash, _, _)| *hash);
+        let out_msgs = OutMsgDescr::try_from_sorted_slice(&messages)?;
+        let queue_diff = QueueDiffStuff::builder(shard, 1, &HashBytes::ZERO)
+            .with_processed_to([(shard, QueueKey::min_for_lt(0))].into())
+            .with_messages(
+                &QueueKey::max_for_lt(0),
+                &QueueKey::max_for_lt(0),
+                messages.iter().map(|(hash, _, _)| hash),
+            )
+            .serialize()
+            .build(&block_id)
+            .data;
+        let header = QueueStateHeader {
+            shard_ident: shard,
+            seqno: 1,
+            queue_diffs: vec![queue_diff.as_ref().clone()],
+        };
+        QueueStateWriter::new(&states_dir, &block_id, header, vec![
+            queue_diff.zip(&out_msgs),
+        ])
+        .write(None)?;
+        let compressed = std::fs::read(
+            states_dir
+                .file(QueueStateWriter::file_name(&block_id))
+                .path(),
+        )?;
+        let decompressed = zstd_decompress_simple(&compressed)?;
+        let top_update = OutMsgQueueUpdates {
+            diff_hash: *queue_diff.diff_hash(),
+            tail_len: 1,
+        };
+        let mut reader = QueueStateReader::begin_from_mapped(&decompressed, &top_update)?;
+        assert!(reader.state().messages.len() >= message_count.div_ceil(10_000));
+        if message_count == 3_800 || message_count == 3_900 {
+            assert_eq!(reader.state().messages.len(), 1);
+        } else if message_count == 4_200 || message_count == 5_000 {
+            assert_eq!(reader.state().messages.len(), 2);
+        }
+        let mut diff = reader.read_next_queue_diff()?.unwrap();
+        for (hash, _, _) in &messages {
+            assert_eq!(diff.read_next_message()?.unwrap().repr_hash(), hash);
+        }
+        assert!(diff.read_next_message()?.is_none());
+        reader.finish()?;
+    }
+    Ok(())
+}

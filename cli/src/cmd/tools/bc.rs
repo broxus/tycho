@@ -7,11 +7,12 @@ use anyhow::{Context, Result};
 use reqwest::Url;
 use serde::Serialize;
 use tycho_block_util::config::{apply_price_factor, compute_gas_price_factor};
+use tycho_collator::config_admission::validate_config_candidate;
 use tycho_crypto::ed25519;
 use tycho_types::boc::Boc;
 use tycho_types::models::{
-    Account, AccountState, BlockchainConfigParams, ConfigParam11, ExtInMsgInfo, MsgInfo,
-    OwnedMessage, SignatureContext, StdAddr, ValidatorSet,
+    Account, AccountState, BlockchainConfig, BlockchainConfigParams, ConfigParam11, ExtInMsgInfo,
+    MsgInfo, OwnedMessage, SignatureContext, StdAddr, ValidatorSet,
 };
 use tycho_types::num::Tokens;
 use tycho_types::prelude::*;
@@ -40,6 +41,7 @@ impl Cmd {
             .block_on(signal::run_or_terminate(async move {
                 match self.cmd {
                     SubCmd::GetParam(cmd) => cmd.run().await,
+                    SubCmd::CheckConfig(cmd) => cmd.run().await,
                     SubCmd::SetParam(cmd) => cmd.run().await,
                     SubCmd::SetMasterKey(cmd) => cmd.run().await,
                     SubCmd::SetElectorCode(cmd) => cmd.run().await,
@@ -55,6 +57,7 @@ impl Cmd {
 #[derive(clap::Parser)]
 enum SubCmd {
     GetParam(GetParamCmd),
+    CheckConfig(CheckConfigCmd),
     SetParam(SetParamCmd),
     SetMasterKey(SetMasterKeyCmd),
     SetElectorCode(SetElectorCode),
@@ -62,6 +65,124 @@ enum SubCmd {
     ListProposals(CmdListProposals),
     GenProposal(CmdGenProposal),
     GenProposalVote(CmdGenProposalVote),
+}
+
+#[derive(clap::Args)]
+struct AdmissionArgs {
+    /// Skip the node's configuration admission check (for emergency recovery).
+    #[clap(long)]
+    skip_admission_check: bool,
+
+    /// Allow a direct write of validator set parameters 32 through 37.
+    #[clap(long)]
+    allow_validator_set: bool,
+}
+
+fn refuse_direct_validator_set(param: i32, allowed: bool) -> Result<()> {
+    anyhow::ensure!(
+        allowed || !matches!(param, 32..=37),
+        "config param {param}: direct writes to validator set parameters 32 through 37 require --allow-validator-set; \
+         in v1.0.0 a set change while the previous switch is pending permanently stops every validator"
+    );
+    Ok(())
+}
+
+fn candidate_with_change(
+    stored: &BlockchainConfig,
+    param: i32,
+    value: Option<Cell>,
+) -> Result<BlockchainConfig> {
+    let index = u32::try_from(param).context("config parameter index must be nonnegative")?;
+    let mut candidate = stored.clone();
+    match value {
+        Some(value) => {
+            candidate.params.set_raw(index, value)?;
+        }
+        None => {
+            candidate.params.remove(index)?;
+        }
+    }
+    Ok(candidate)
+}
+
+fn check_change(
+    active: &BlockchainConfig,
+    stored: &BlockchainConfig,
+    param: i32,
+    value: Option<Cell>,
+    skip: bool,
+) -> Result<()> {
+    if skip {
+        eprintln!("warning: skipping node configuration admission check for param {param}");
+        return Ok(());
+    }
+    let candidate = candidate_with_change(stored, param, value)?;
+    if let Err(error) = validate_config_candidate(&candidate, Some(active), now_sec()) {
+        let prior = validate_config_candidate(stored, Some(active), now_sec());
+        if let Err(prior) = prior {
+            anyhow::bail!(
+                "config param {param} refused: stored configuration is already rejected by nodes ({prior:#}); \
+                 candidate remains rejected ({error:#})"
+            );
+        }
+        anyhow::bail!("config param {param} refused by node admission: {error:#}");
+    }
+    Ok(())
+}
+
+async fn load_config_pair(client: &JrpcClient) -> Result<(BlockchainConfig, BlockchainConfig)> {
+    let active = client.get_config().await?.config;
+    let (account, _) = client
+        .get_account(&StdAddr::new(-1, active.address))
+        .await
+        .context("failed to get config account state")?
+        .expect_existing()?;
+    let stored = ConfigContract(&account).make_blockchain_config()?;
+    Ok((active, stored))
+}
+
+/// Check the config contract's stored dictionary against the node's active config.
+#[derive(clap::Parser)]
+struct CheckConfigCmd {
+    #[clap(long)]
+    rpc: Url,
+}
+
+impl CheckConfigCmd {
+    async fn run(self) -> Result<()> {
+        let client = JrpcClient::new(self.rpc)?;
+        let (active, stored) = load_config_pair(&client).await?;
+        let mut indices = BTreeSet::new();
+        for item in active.params.as_dict().iter() {
+            indices.insert(item?.0);
+        }
+        for item in stored.params.as_dict().iter() {
+            indices.insert(item?.0);
+        }
+        let mut differing = Vec::new();
+        for index in indices {
+            let active_value = active.params.get_raw_cell(index)?;
+            let stored_value = stored.params.get_raw_cell(index)?;
+            if active_value != stored_value {
+                differing.push(serde_json::json!({
+                    "param": index,
+                    "active_hash": active_value.as_ref().map(|cell| cell.repr_hash()),
+                    "stored_hash": stored_value.as_ref().map(|cell| cell.repr_hash()),
+                    "active_value": active_value.as_ref().map(Boc::encode_base64),
+                    "stored_value": stored_value.as_ref().map(Boc::encode_base64),
+                }));
+            }
+        }
+        let verdict = validate_config_candidate(&stored, Some(&active), now_sec())
+            .map_err(|error| format!("{error:#}"));
+        print_json(serde_json::json!({
+            "equals_active": differing.is_empty(),
+            "differences": differing,
+            "admission": match &verdict { Ok(()) => "accepted", Err(_) => "rejected" },
+            "reason": verdict.as_ref().err(),
+        }))?;
+        verdict.map_err(anyhow::Error::msg)
+    }
 }
 
 /// Get blockchain config parameter
@@ -126,6 +247,9 @@ pub struct SetParamCmd {
     rpc: Url,
 
     #[clap(flatten)]
+    admission: AdmissionArgs,
+
+    #[clap(flatten)]
     sign: KeyArgs,
 }
 
@@ -134,6 +258,7 @@ impl SetParamCmd {
         let client = JrpcClient::new(self.rpc)?;
 
         let index = self.param as u32;
+        refuse_direct_validator_set(self.param, self.admission.allow_validator_set)?;
 
         let value = if self.raw_value {
             Boc::decode_base64(self.value).context("invalid param")?
@@ -147,6 +272,14 @@ impl SetParamCmd {
             params.as_dict().get(index)?.context("invalid param")?
         };
 
+        let (active, stored) = load_config_pair(&client).await?;
+        check_change(
+            &active,
+            &stored,
+            self.param,
+            Some(value.clone()),
+            self.admission.skip_admission_check,
+        )?;
         send_config_action(&client, Action::SubmitParam { index, value }, &self.sign).await
     }
 }
@@ -303,6 +436,8 @@ struct ParsedConfigProposal {
     action: ParsedConfigProposalValue,
     expire_at: u32,
     #[serde(with = "serde_helpers::string")]
+    instance_id: u64,
+    #[serde(with = "serde_helpers::string")]
     until_expire_at: humantime::FormattedDuration,
     prev_param_value_hash: Option<HashBytes>,
     vset_id: HashBytes,
@@ -336,6 +471,7 @@ impl ParsedConfigProposal {
             is_critical: proposal.is_critical,
             action,
             expire_at: proposal.expire_at,
+            instance_id: proposal.instance_id,
             until_expire_at: humantime::format_duration(until_expire_at),
             prev_param_value_hash: proposal.prev_param_value_hash,
             vset_id: proposal.vset_id,
@@ -511,6 +647,24 @@ enum CmdGenProposalAction {
         ignore_prev_value: bool,
 
         #[clap(flatten)]
+        admission: AdmissionArgs,
+
+        #[clap(flatten)]
+        args: CmdGenProposalArgs,
+    },
+    /// Remove a non-mandatory blockchain config parameter
+    RemoveParam {
+        /// parameter index
+        param: i32,
+
+        /// do not require the exact value to be removed
+        #[clap(long)]
+        ignore_prev_value: bool,
+
+        #[clap(flatten)]
+        admission: AdmissionArgs,
+
+        #[clap(flatten)]
         args: CmdGenProposalArgs,
     },
     /// Set blockchain config key
@@ -568,12 +722,13 @@ impl CmdGenProposal {
         }
 
         let mut use_prev_value_hash = false;
-        let (param, value, args) = match self.action {
+        let (param, value, args, admission) = match self.action {
             CmdGenProposalAction::SetParam {
                 param,
                 value,
                 raw_value,
                 ignore_prev_value,
+                admission,
                 args,
             } => {
                 let index = param as u32;
@@ -589,12 +744,26 @@ impl CmdGenProposal {
                     Some(params.as_dict().get(index)?.context("invalid param")?)
                 };
                 use_prev_value_hash = !ignore_prev_value;
-                (param, value, args)
+                (param, value, args, Some(admission))
+            }
+            CmdGenProposalAction::RemoveParam {
+                param,
+                ignore_prev_value,
+                admission,
+                args,
+            } => {
+                use_prev_value_hash = !ignore_prev_value;
+                (param, None, args, Some(admission))
             }
             CmdGenProposalAction::SetMasterKey { pubkey, args } => {
                 let pubkey = parse_public_key(pubkey.as_bytes(), false)?;
                 let value = CellBuilder::build_from(HashBytes::wrap(pubkey.as_bytes()))?;
-                (ConfigContract::PARAM_IDX_OWN_PUBKEY, Some(value), args)
+                (
+                    ConfigContract::PARAM_IDX_OWN_PUBKEY,
+                    Some(value),
+                    args,
+                    None,
+                )
             }
             CmdGenProposalAction::SetElectorCode {
                 code_path,
@@ -602,7 +771,12 @@ impl CmdGenProposal {
                 args,
             } => {
                 let value = build_update_code_value("elector", code_path, upgrade_args)?;
-                (ConfigContract::PARAM_IDX_ELECTOR_CODE, Some(value), args)
+                (
+                    ConfigContract::PARAM_IDX_ELECTOR_CODE,
+                    Some(value),
+                    args,
+                    None,
+                )
             }
             CmdGenProposalAction::SetConfigCode {
                 code_path,
@@ -610,15 +784,34 @@ impl CmdGenProposal {
                 args,
             } => {
                 let value = build_update_code_value("config", code_path, upgrade_args)?;
-                (ConfigContract::PARAM_IDX_CONFIG_CODE, Some(value), args)
+                (
+                    ConfigContract::PARAM_IDX_CONFIG_CODE,
+                    Some(value),
+                    args,
+                    None,
+                )
             }
         };
         let index = param as u32;
+
+        if let Some(admission) = &admission {
+            refuse_direct_validator_set(param, admission.allow_validator_set)?;
+        }
 
         let client = JrpcClient::new(args.rpc)?;
 
         let config_account = get_config_account(&client).await?;
         let blockchain_config = ConfigContract(&config_account).make_blockchain_config()?;
+        if let Some(admission) = admission {
+            let active = client.get_config().await?.config;
+            check_change(
+                &active,
+                &blockchain_config,
+                param,
+                value.clone(),
+                admission.skip_admission_check,
+            )?;
+        }
 
         {
             let mandatory_params = blockchain_config.get_mandatory_params()?;
@@ -630,7 +823,8 @@ impl CmdGenProposal {
 
         let is_critical = {
             let critical_params = blockchain_config.get_critical_params()?;
-            critical_params.get(index)?.is_some()
+            ConfigContract::is_special_critical_param(param)
+                || critical_params.get(index)?.is_some()
         };
 
         let proposal_config = {
@@ -725,6 +919,9 @@ pub struct CmdGenProposalVote {
     #[clap(long)]
     query_id: Option<u64>,
 
+    #[clap(flatten)]
+    admission: AdmissionArgs,
+
     /// Proposal hash.
     hash: HashBytes,
 }
@@ -756,7 +953,19 @@ impl CmdGenProposalVote {
             anyhow::bail!("no active proposal found with hash {}", self.hash);
         };
 
-        let validator_idx =
+        if proposal.param_idx >= 0 {
+            refuse_direct_validator_set(proposal.param_idx, self.admission.allow_validator_set)?;
+            let stored = ConfigContract(&config_account).make_blockchain_config()?;
+            check_change(
+                &blockchain_config,
+                &stored,
+                proposal.param_idx,
+                proposal.param_value.clone(),
+                self.admission.skip_admission_check,
+            )?;
+        }
+
+        let (validator_idx, vset_id) =
             proposal.resolve_validator_idx(&blockchain_config.params, &keypair.public_key)?;
 
         let query_id = self.query_id.unwrap_or_else(tycho_util::time::now_millis);
@@ -764,6 +973,8 @@ impl CmdGenProposalVote {
             query_id,
             validator_idx,
             &self.hash,
+            &vset_id,
+            proposal.instance_id,
             &keypair,
             signature_context,
         );
@@ -795,7 +1006,10 @@ struct KeyArgs {
 impl KeyArgs {
     fn get_keypair(&self) -> Result<ed25519::KeyPair> {
         let key = match &self.key {
-            Some(key) => key.clone().into_bytes(),
+            Some(key) => {
+                crate::util::warn_secret_in_argv();
+                key.clone().into_bytes()
+            }
             None if std::io::stdin().is_terminal() => {
                 anyhow::bail!("expected a `key` param or an stdin input");
             }
@@ -868,7 +1082,8 @@ async fn prepare_action(
     let mut buffer = [0u8; 32];
     data.load_raw(&mut buffer, 256)
         .context("Failed to get public key")?;
-    let public = ed25519::PublicKey::from_bytes(buffer).context("Invalid config public key")?;
+    let public =
+        ed25519::PublicKey::from_bytes_strict(buffer).context("Invalid config public key")?;
 
     anyhow::ensure!(
         &public == expected_pubkey,
@@ -878,7 +1093,7 @@ async fn prepare_action(
     Ok(seqno)
 }
 
-fn create_message(
+pub(crate) fn create_message(
     seqno: u32,
     config_addr: &StdAddr,
     action: Action,
@@ -979,3 +1194,60 @@ impl Action {
 }
 
 const DEFAULT_TTL: u32 = 40; // seconds
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn admitted_fixture() -> Result<BlockchainConfig> {
+        super::super::gen_zerostate::make_admitted_test_config()
+    }
+
+    #[test]
+    fn candidate_uses_stored_dictionary_and_applies_set_or_remove() -> Result<()> {
+        let stored = admitted_fixture()?;
+        let replacement = CellBuilder::build_from(123u32)?;
+        let set = candidate_with_change(&stored, 40, Some(replacement.clone()))?;
+        assert_eq!(set.params.get_raw_cell(40)?, Some(replacement.clone()));
+        assert_ne!(stored.params.get_raw_cell(40)?, Some(replacement.clone()));
+        let removed = candidate_with_change(&set, 40, None)?;
+        assert_eq!(removed.params.get_raw_cell(40)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn admission_refuses_invalid_change_and_allows_repair() -> Result<()> {
+        let active = admitted_fixture()?;
+        let bad = CellBuilder::new().build()?;
+        let error = check_change(&active, &active, 1, Some(bad.clone()), false).unwrap_err();
+        assert!(error.to_string().contains("config param 1"), "{error:#}");
+
+        let stored = candidate_with_change(&active, 1, Some(bad))?;
+        let error = check_change(
+            &active,
+            &stored,
+            14,
+            Some(CellBuilder::build_from(1u32)?),
+            false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("already rejected"), "{error:#}");
+
+        let original = active.params.get_raw_cell(1)?.context("missing param 1")?;
+        check_change(&active, &stored, 1, Some(original), false)?;
+        check_change(&active, &stored, 1, Some(CellBuilder::new().build()?), true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn direct_validator_set_writes_require_separate_flag() {
+        for param in 32..=37 {
+            let error = refuse_direct_validator_set(param, false).unwrap_err();
+            assert!(error.to_string().contains("--allow-validator-set"));
+            assert!(error.to_string().contains("32 through 37"));
+            refuse_direct_validator_set(param, true).unwrap();
+        }
+        refuse_direct_validator_set(31, false).unwrap();
+        refuse_direct_validator_set(38, false).unwrap();
+    }
+}

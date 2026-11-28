@@ -26,6 +26,69 @@ pub struct InternalQueueSnapshot {
 }
 
 impl InternalQueueSnapshot {
+    /// Returns all partitions that currently contain partition-indexed queue
+    /// state.
+    ///
+    /// Message keys start with a big-endian partition prefix. Statistic keys
+    /// start with a shard and partition prefix. Seeking to the next prefix in
+    /// each table avoids scanning every row in a partition.
+    pub fn read_queue_partitions(&self) -> anyhow::Result<FastHashSet<QueuePartitionIdx>> {
+        let mut partitions = FastHashSet::default();
+
+        let table = &self.db.shard_internal_messages;
+        let mut read_config = table.new_read_config();
+        read_config.set_snapshot(&self.snapshot);
+
+        let cf = table.cf();
+        let mut iter = self.db.rocksdb().raw_iterator_cf_opt(&cf, read_config);
+
+        iter.seek_to_first();
+        while let Some(key) = iter.key() {
+            let partition = ShardsInternalMessagesKey::from(key).partition;
+            partitions.insert(partition);
+
+            let Some(next_partition) = partition.0.checked_add(1) else {
+                break;
+            };
+            iter.seek(next_partition.to_be_bytes());
+        }
+        iter.status()?;
+
+        let table = &self.db.internal_message_stats;
+        let mut read_config = table.new_read_config();
+        read_config.set_snapshot(&self.snapshot);
+
+        let cf = table.cf();
+        let mut iter = self.db.rocksdb().raw_iterator_cf_opt(&cf, read_config);
+        let partition_prefix_len = ShardIdent::SIZE_HINT + QueuePartitionIdx::SIZE_HINT;
+
+        iter.seek_to_first();
+        while let Some(key) = iter.key() {
+            let mut reader = key;
+            let stat_key = StatKey::deserialize(&mut reader);
+            partitions.insert(stat_key.partition);
+
+            let mut next_prefix = key[..partition_prefix_len].to_vec();
+            let mut advanced = false;
+            for byte in next_prefix.iter_mut().rev() {
+                if *byte == u8::MAX {
+                    *byte = 0;
+                } else {
+                    *byte += 1;
+                    advanced = true;
+                    break;
+                }
+            }
+            if !advanced {
+                break;
+            }
+            iter.seek(next_prefix);
+        }
+        iter.status()?;
+
+        Ok(partitions)
+    }
+
     /// Retrieves the last applied diff sequence number for a given shard.
     ///
     /// # Arguments
@@ -165,14 +228,14 @@ impl InternalQueueSnapshot {
             shard_ident: *shard_ident,
             partition,
             max_message: *from,
-            dest: RouterAddr::MIN,
+            dest: RouterAddr::STORAGE_KEY_MIN,
         };
 
         let to = StatKey {
             shard_ident: *shard_ident,
             partition,
             max_message: *to,
-            dest: RouterAddr::MAX,
+            dest: RouterAddr::STORAGE_KEY_MAX,
         };
 
         let from_bytes = from.to_vec();
@@ -233,13 +296,13 @@ impl InternalQueueSnapshot {
                 shard_ident: *shard_ident,
                 partition,
                 max_message: *from,
-                dest: RouterAddr::MIN,
+                dest: RouterAddr::STORAGE_KEY_MIN,
             };
             let to_key = StatKey {
                 shard_ident: *shard_ident,
                 partition,
                 max_message: *to,
-                dest: RouterAddr::MAX,
+                dest: RouterAddr::STORAGE_KEY_MAX,
             };
 
             let from_bytes = from_key.to_vec();

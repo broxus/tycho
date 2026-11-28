@@ -16,6 +16,8 @@ use crate::tracing_targets;
 pub struct GcManager {
     pub delete_until: Arc<Mutex<GcRange>>,
     pub abort_handle: AbortHandle,
+    #[cfg(test)]
+    gc_state: Arc<Mutex<GcRange>>,
 }
 
 impl GcManager {
@@ -24,12 +26,12 @@ impl GcManager {
         execution_interval: Duration,
     ) -> Self {
         let delete_until = Arc::new(Mutex::new(GcRange::new()));
+        let gc_state = Arc::new(Mutex::new(GcRange::new()));
 
         let abort_handle = tokio::spawn({
             let delete_until = delete_until.clone();
+            let gc_state = gc_state.clone();
             async move {
-                let gc_state = Arc::new(Mutex::new(GcRange::new()));
-
                 let mut interval = tokio::time::interval(execution_interval);
                 loop {
                     interval.tick().await;
@@ -52,7 +54,24 @@ impl GcManager {
         GcManager {
             delete_until,
             abort_handle,
+            #[cfg(test)]
+            gc_state,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn completed_through(
+        &self,
+        partition: QueuePartitionIdx,
+        shard: ShardIdent,
+        end_key: QueueKey,
+    ) -> bool {
+        self.gc_state.try_lock().is_ok_and(|state| {
+            state
+                .get(&partition)
+                .and_then(|shards| shards.get(&shard))
+                .is_some_and(|last| last.end_key >= end_key)
+        })
     }
 
     pub fn update_delete_until(
@@ -86,11 +105,18 @@ fn gc_task<V: InternalMessageValue>(
     let mut gc_state = gc_state.lock().unwrap();
     for (partition, delete_until) in &delete_until {
         for (shard, current_last_key) in delete_until.iter() {
-            let can_delete = gc_state
-                .get(partition)
-                .unwrap_or(&FastHashMap::default())
-                .get(shard)
-                .is_none_or(|last_key| current_last_key.end_key > last_key.end_key);
+            // The default key is also the conservative frontier used when an
+            // authenticated top has no contribution for this shard.  It is a
+            // sentinel, not a non-empty deletion range.  Passing
+            // `default..default` to the storage layer creates equal message
+            // bounds but reversed statistics bounds and poisons RocksDB with
+            // a background error.
+            let can_delete = current_last_key.end_key > QueueKey::default()
+                && gc_state
+                    .get(partition)
+                    .unwrap_or(&FastHashMap::default())
+                    .get(shard)
+                    .is_none_or(|last_key| current_last_key.end_key > last_key.end_key);
 
             if can_delete {
                 let range = vec![QueueShardRange {

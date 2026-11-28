@@ -10,7 +10,7 @@ use tycho_types::models::ConsensusConfig;
 use tycho_util::metrics::HistogramGuard;
 
 use crate::dag::Wave;
-use crate::engine::MempoolConfig;
+use crate::engine::{MAX_CONSENSUS_POINT_BYTES, MempoolConfig};
 use crate::models::point::proto_utils::{PointBodyWrite, PointRawRead, PointRead, PointWrite};
 use crate::models::point::{Digest, PointData, Signature};
 use crate::models::{PointId, PointInfo, Round};
@@ -53,10 +53,15 @@ impl Point {
     pub fn max_byte_size(consensus_config: &ConsensusConfig) -> usize {
         let min_ext_msg_boc_size: usize = 48;
 
-        let max_payload_size: usize = tl_proto::bytes_max_size_hint(min_ext_msg_boc_size)
-            * (1 + (consensus_config.payload_batch_bytes.get() as usize / min_ext_msg_boc_size));
+        let max_payload_size = tl_proto::bytes_max_size_hint(min_ext_msg_boc_size).saturating_mul(
+            1usize.saturating_add(
+                consensus_config.payload_batch_bytes.get() as usize / min_ext_msg_boc_size,
+            ),
+        );
 
-        4 + max_payload_size + PointInfo::MAX_BYTE_SIZE
+        4usize
+            .saturating_add(max_payload_size)
+            .saturating_add(PointInfo::MAX_BYTE_SIZE)
     }
 
     pub fn new(
@@ -73,7 +78,8 @@ impl Point {
             "produced point author must match local key pair"
         );
 
-        let mut serialized = Vec::<u8>::with_capacity(conf.point_max_bytes);
+        let mut serialized =
+            Vec::<u8>::with_capacity(conf.point_max_bytes.min(MAX_CONSENSUS_POINT_BYTES));
         PointWrite {
             digest: &Digest::ZERO,
             signature: &Signature::ZERO,

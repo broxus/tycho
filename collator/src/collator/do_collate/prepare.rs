@@ -74,6 +74,7 @@ impl<'a, 'b> Phase<PrepareState<'a, 'b>> {
                 strict_extra_currency: true,
                 authority_marks_enabled: capabilities.contains(GlobalCapability::CapSuspendByMarks),
                 vm_modifiers: tycho_vm::BehaviourModifiers {
+                    strict_ed25519_keys: true,
                     signature_with_id: capabilities
                         .contains(GlobalCapability::CapSignatureWithId)
                         .then_some(self.state.mc_data.global_id),

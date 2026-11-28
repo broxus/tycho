@@ -99,6 +99,12 @@ where
     delayed_mc_state_update: Arc<Mutex<Option<Arc<McData>>>>,
 }
 
+fn last_master_block_id<'a>(
+    block_ids: impl DoubleEndedIterator<Item = &'a BlockId>,
+) -> Option<BlockId> {
+    block_ids.rev().find(|id| id.is_masterchain()).copied()
+}
+
 fn metrics_report_last_applied_block_and_anchor(
     state: &ShardStateStuff,
     processed_upto: &ProcessedUptoInfo,
@@ -888,12 +894,8 @@ where
     ) -> Result<HandleTaskResult<CF::Collator>> {
         // find last master block in buffer
         // will skip sync for all master blocks before it
-        let mut last_mc_block_id_opt = None;
-        for HandledBlockFromBcCtx { state, .. } in batch.iter().rev() {
-            if state.block_id().is_masterchain() {
-                last_mc_block_id_opt = Some(*state.block_id());
-            }
-        }
+        let last_mc_block_id_opt =
+            last_master_block_id(batch.iter().map(|ctx| ctx.state.block_id()));
 
         let mut collator_tasks = vec![];
         let mut cancel_action = None;
@@ -917,25 +919,37 @@ where
                 })?;
             // TODO: `refresh_collations_sessions` should return only `init` or `resume` tasks,
             //      which can be awaited here, and `try_collate` should be called from the main flow
-            // check invariants
-            if !is_last_mc_block_in_batch {
-                assert!(
-                    res.collator_tasks.is_empty(),
-                    "only last master block should run collator tasks",
-                );
-            }
+            // A locally collated key block can commit its delayed state update here,
+            // even if newer master blocks are present in the same batch.
             if !shard_id.is_masterchain() {
                 assert!(
                     res.collator_tasks.is_empty(),
                     "should not run collator tasks on shard block processing",
                 );
             }
-            // get collator tasks only from the last master block processing
-            if !res.collator_tasks.is_empty() {
-                collator_tasks = res.collator_tasks;
-            }
+            collator_tasks.extend(res.collator_tasks);
             // get the most actual action after cancel
             update_action_after(&mut cancel_action, res.cancel_action);
+        }
+
+        if let Some(ActionAfterCancel::SyncToAppliedMcBlock {
+            trigger_block_id_short,
+            last_collated_mc_block_id,
+            applied_range,
+            process_state_update_mode,
+        }) = &mut cancel_action
+        {
+            // A non-last key block may request a session-only sync. Sync the latest
+            // applied state in the batch and resume its collators after cancellation.
+            if let Some(last_mc_block_id) = last_mc_block_id_opt {
+                *trigger_block_id_short = last_mc_block_id.as_short_id();
+                (*last_collated_mc_block_id, *applied_range) = self
+                    .blocks_cache
+                    .get_last_collated_block_and_applied_mc_queue_range();
+                *process_state_update_mode = ProcessMcStateUpdateMode::StartCollation {
+                    reset_collators: true,
+                };
+            }
         }
 
         Ok(HandleTaskResult {

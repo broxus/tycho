@@ -36,6 +36,12 @@ pub fn print_json<T: Serialize>(output: T) -> Result<()> {
     Ok(())
 }
 
+pub fn warn_secret_in_argv() {
+    eprintln!(
+        "warning: secret key passed in command-line arguments; use stdin to avoid shell history and process-list exposure"
+    );
+}
+
 // TODO: move into types
 pub fn compute_storage_used(account: &Account) -> Result<StorageUsed> {
     let cell = {
@@ -67,8 +73,9 @@ pub fn parse_secret_key(key: &[u8], raw_key: bool) -> Result<ed25519::SecretKey>
 }
 
 pub fn parse_public_key(key: &[u8], raw_key: bool) -> Result<ed25519::PublicKey> {
-    parse_hash(key, raw_key)
-        .and_then(|bytes| ed25519::PublicKey::from_bytes(bytes).context("invalid public key"))
+    parse_hash(key, raw_key).and_then(|bytes| {
+        ed25519::PublicKey::from_bytes_strict(bytes).context("invalid public key")
+    })
 }
 
 fn parse_hash(key: &[u8], raw: bool) -> Result<[u8; 32]> {
@@ -347,5 +354,16 @@ mod tests {
         assert_eq!(FpTokens(10000000).to_string(), "0.01");
         assert_eq!(FpTokens(100000000).to_string(), "0.1");
         assert_eq!(FpTokens(1000000000).to_string(), "1");
+    }
+
+    #[test]
+    fn parse_public_key_rejects_weak_keys() {
+        let mut identity = [0; 32];
+        identity[0] = 1;
+        assert!(parse_public_key(&identity, true).is_err());
+        assert!(parse_public_key(&[0; 32], true).is_err());
+
+        let strong = ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
+        assert_eq!(parse_public_key(strong.as_bytes(), true).unwrap(), strong);
     }
 }

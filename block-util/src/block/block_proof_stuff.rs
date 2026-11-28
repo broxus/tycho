@@ -297,15 +297,7 @@ impl BlockProofStuff {
             signatures.total_weight
         );
 
-        match (weight.checked_mul(3), total_weight.checked_mul(2)) {
-            (Some(weight_x3), Some(total_weight_x2)) => {
-                anyhow::ensure!(
-                    weight_x3 > total_weight_x2,
-                    "proof contains too small signatures weight"
-                );
-            }
-            _ => anyhow::bail!("overflow while checking signature weight"),
-        }
+        check_weight_quorum(weight, total_weight)?;
 
         Ok(())
     }
@@ -415,6 +407,14 @@ impl BlockProofStuff {
     }
 }
 
+fn check_weight_quorum(weight: u64, total_weight: u64) -> Result<()> {
+    anyhow::ensure!(
+        weight >= super::weight_threshold(total_weight),
+        "proof contains too small signatures weight"
+    );
+    Ok(())
+}
+
 impl AsRef<BlockProof> for BlockProofStuff {
     #[inline]
     fn as_ref(&self) -> &BlockProof {
@@ -464,6 +464,14 @@ pub fn check_with_prev_key_block_proof(
         "given previous key block is not a masterchain block (id: {key_block_id})",
     );
 
+    let (prev_key_block, _) = prev_key_block_proof.virtualize_block()?;
+    anyhow::ensure!(
+        virt_block.global_id == prev_key_block.global_id,
+        "proof global id mismatch with previous key block (found: {}, expected: {})",
+        virt_block.global_id,
+        prev_key_block.global_id,
+    );
+
     let prev_key_block_seqno = virt_block_info.prev_key_block_seqno;
     anyhow::ensure!(
         key_block_id.seqno == prev_key_block_seqno,
@@ -493,6 +501,13 @@ pub fn check_with_master_state(
     virt_block: &Block,
     virt_block_info: &BlockInfo,
 ) -> Result<()> {
+    anyhow::ensure!(
+        virt_block.global_id == master_state.state().global_id,
+        "proof global id mismatch with master state (found: {}, expected: {})",
+        virt_block.global_id,
+        master_state.state().global_id,
+    );
+
     if virt_block_info.key_block {
         pre_check_key_block_proof(virt_block)?;
     } else {
@@ -584,5 +599,87 @@ pub struct AlwaysInclude;
 impl MerkleFilter for AlwaysInclude {
     fn check(&self, _: &HashBytes) -> FilterAction {
         FilterAction::Include
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tycho_crypto::ed25519::{KeyPair, SecretKey};
+    use tycho_types::dict;
+
+    use super::*;
+
+    #[test]
+    fn proof_checker_accepts_valid_high_weight_certificate() {
+        let block_id = BlockId {
+            shard: ShardIdent::MASTERCHAIN,
+            seqno: 1,
+            root_hash: HashBytes::ZERO,
+            file_hash: HashBytes::ZERO,
+        };
+        let data = Block::build_data_for_sign(&block_id);
+        let per_validator = 2_049_638_230_412_172_402u64;
+        let total_weight = per_validator * 3;
+        assert_eq!(total_weight, u64::MAX / 3 + 1);
+
+        let keypairs = (1..=3)
+            .map(|byte| KeyPair::from(&SecretKey::from_bytes([byte; 32])))
+            .collect::<Vec<_>>();
+        let validators = keypairs
+            .iter()
+            .enumerate()
+            .map(|(index, keypair)| IndexedValidatorDescription {
+                desc: ValidatorDescription {
+                    public_key: HashBytes(keypair.public_key.to_bytes()),
+                    weight: per_validator,
+                    adnl_addr: None,
+                    mc_seqno_since: 0,
+                    prev_total_weight: index as u64 * per_validator,
+                },
+                validator_idx: index as u16,
+            })
+            .collect::<Vec<_>>();
+        let signatures = Dict::from_raw(
+            dict::build_dict_from_sorted_iter(
+                keypairs.iter().enumerate().map(|(index, keypair)| {
+                    let node_id_short = tl_proto::hash(tycho_crypto::tl::PublicKey::Ed25519 {
+                        key: keypair.public_key.as_bytes(),
+                    });
+                    (index as u16, BlockSignature {
+                        node_id_short: node_id_short.into(),
+                        signature: Signature(keypair.sign_raw(&data)),
+                    })
+                }),
+                Cell::empty_context(),
+            )
+            .unwrap(),
+        );
+        let proof = BlockProofStuff::from_proof(Box::new(BlockProof {
+            proof_for: block_id,
+            root: Cell::empty_cell(),
+            signatures: Some(BlockSignatures {
+                validator_info: ValidatorBaseInfo {
+                    validator_list_hash_short: 0,
+                    catchain_seqno: 0,
+                },
+                consensus_info: ConsensusInfo {
+                    vset_switch_round: 0,
+                    prev_vset_switch_round: 0,
+                    genesis_info: GenesisInfo::default(),
+                    prev_shuffle_mc_validators: true,
+                },
+                signature_count: keypairs.len() as u32,
+                total_weight,
+                signatures,
+            }),
+        }));
+        let subset = ValidatorSubsetInfo {
+            validators,
+            short_hash: 0,
+        };
+
+        proof
+            .check_signatures(&subset)
+            .expect("a valid all-signed certificate must exceed strict two thirds");
     }
 }

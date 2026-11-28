@@ -15,7 +15,7 @@ use tycho_core::blockchain_rpc::BlockchainRpcClient;
 use tycho_crypto::ed25519;
 use tycho_slasher_traits::{ValidationSessionId, ValidatorEventsListener};
 use tycho_storage::StorageContext;
-use tycho_types::models::{SignatureContext, StdAddr, ValidatorSet};
+use tycho_types::models::{BlockchainConfigParams, SignatureContext, StdAddr, ValidatorSet};
 use tycho_types::prelude::*;
 use tycho_util::config::PartialConfig;
 use tycho_util::futures::JoinTask;
@@ -55,6 +55,19 @@ const METRIC_BLOCKS_BATCH_DELIVERY_TIME: &str = "tycho_slasher_blocks_batch_deli
 const METRIC_BLOCKS_BATCHES_SUBMITTED_TOTAL: &str = "tycho_slasher_blocks_batches_submitted_total";
 const METRIC_VSET_REPORTS_TOTAL: &str = "tycho_slasher_vset_reports_total";
 const METRIC_ACCUSATIONS_TOTAL: &str = "tycho_slasher_accusations_total";
+
+fn find_params_or_disable(
+    contract: &dyn SlasherContract,
+    config: &BlockchainConfigParams,
+) -> Option<SlasherParams> {
+    match contract.find_params(config) {
+        Ok(params) => params,
+        Err(error) => {
+            tracing::warn!("invalid slasher config param 666; slasher disabled: {error:#}");
+            None
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialConfig)]
 #[serde(default)]
@@ -145,9 +158,7 @@ impl Slasher {
             blockchain_config.get_current_validator_set_raw()?,
         )?);
 
-        let slasher_params = contract
-            .find_params(blockchain_config)
-            .context("failed to find slasher params")?;
+        let slasher_params = find_params_or_disable(&contract, &blockchain_config.params);
         report_config_metrics(slasher_params.as_ref());
         metrics::gauge!(METRIC_BATCH_DELIVERY_TASKS).set(0);
 
@@ -236,10 +247,8 @@ impl Slasher {
             };
 
             let global = state_extra.config.get_global_version()?;
-            let slasher_params = this
-                .contract
-                .find_params(&state_extra.config)
-                .context("failed to find slasher params")?;
+            let slasher_params =
+                find_params_or_disable(this.contract.as_ref(), &state_extra.config.params);
             report_config_metrics(slasher_params.as_ref());
 
             if let Some(slasher_params) = &slasher_params {
@@ -652,4 +661,41 @@ fn report_config_metrics(slasher_params: Option<&SlasherParams>) {
     metrics::gauge!(METRIC_ENABLED).set(slasher_params.is_some() as u8);
     metrics::gauge!(METRIC_BLOCKS_BATCH_SIZE)
         .set(slasher_params.map_or(0, |params| params.blocks_batch_size.get()));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU8;
+
+    use tycho_block_util::config::StdSlasherParams;
+    use tycho_types::models::BlockchainConfig;
+
+    use super::*;
+
+    #[test]
+    fn malformed_slasher_config_disables_slasher() -> Result<()> {
+        let mut config = BlockchainConfig::new_empty(HashBytes::ZERO);
+        let contract = StdSlasherContract;
+        assert!(find_params_or_disable(&contract, &config.params).is_none());
+
+        config.params.set_raw(666, Cell::default())?;
+        assert!(find_params_or_disable(&contract, &config.params).is_none());
+
+        let mut zero_batch = CellBuilder::new();
+        zero_batch.store_u8(1)?;
+        zero_batch.store_u256(&HashBytes::ZERO)?;
+        zero_batch.store_u8(0)?;
+        config.params.set_raw(666, zero_batch.build()?)?;
+        assert!(find_params_or_disable(&contract, &config.params).is_none());
+
+        config.params.set_raw(
+            666,
+            CellBuilder::build_from(StdSlasherParams {
+                address: HashBytes::ZERO,
+                blocks_batch_size: NonZeroU8::new(1).unwrap(),
+            })?,
+        )?;
+        assert!(find_params_or_disable(&contract, &config.params).is_some());
+        Ok(())
+    }
 }

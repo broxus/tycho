@@ -42,7 +42,7 @@ impl NodeKeys {
     }
 
     pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<()> {
-        tycho_util::serde_helpers::save_json_to_file(self, path)
+        tycho_util::serde_helpers::save_secret_json_to_file(self, path)
     }
 
     pub fn as_secret(&self) -> ed25519::SecretKey {

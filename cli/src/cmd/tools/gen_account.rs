@@ -45,6 +45,10 @@ impl SubCmd {
 /// Generate a simple wallet state
 #[derive(clap::Parser)]
 struct WalletCmd {
+    /// Explicitly select the legacy `EverWallet` binary without in-tree source.
+    #[clap(long)]
+    allow_legacy: bool,
+
     /// Account public key.
     #[clap(short, long, required = true)]
     pubkey: String,
@@ -55,6 +59,7 @@ struct WalletCmd {
 
 impl WalletCmd {
     fn run(self) -> Result<()> {
+        require_legacy_choice(self.allow_legacy, "ever_wallet_code.boc")?;
         let pubkey =
             parse_public_key(self.pubkey.as_bytes(), false).context("invalid deployer pubkey")?;
 
@@ -64,13 +69,17 @@ impl WalletCmd {
         }
         .build()?;
 
-        write_state(&account, &state)
+        write_state(&account, &state, "ever_wallet_code.boc")
     }
 }
 
 /// Generate a multisig wallet state
 #[derive(clap::Parser)]
 struct MultisigCmd {
+    /// Explicitly select a legacy multisig binary without in-tree source.
+    #[clap(long)]
+    allow_legacy: bool,
+
     /// account public key
     #[clap(short, long, required = true)]
     pubkey: String,
@@ -97,6 +106,12 @@ struct MultisigCmd {
 
 impl MultisigCmd {
     fn run(self) -> Result<()> {
+        let binary = if self.updatable {
+            "setcode_multisig_code.boc"
+        } else {
+            "safe_multisig_code.boc"
+        };
+        require_legacy_choice(self.allow_legacy, binary)?;
         let pubkey =
             parse_public_key(self.pubkey.as_bytes(), false).context("invalid deployer pubkey")?;
 
@@ -117,13 +132,17 @@ impl MultisigCmd {
         }
         .build()?;
 
-        write_state(&account, &state)
+        write_state(&account, &state, binary)
     }
 }
 
 /// Generate a giver state
 #[derive(clap::Parser)]
 struct GiverCmd {
+    /// Explicitly select the legacy giver binary without in-tree source.
+    #[clap(long)]
+    allow_legacy: bool,
+
     /// account public key
     #[clap(short, long, required = true)]
     pubkey: String,
@@ -134,6 +153,7 @@ struct GiverCmd {
 
 impl GiverCmd {
     fn run(self) -> Result<()> {
+        require_legacy_choice(self.allow_legacy, "giver_state.boc")?;
         let pubkey =
             parse_public_key(self.pubkey.as_bytes(), false).context("invalid deployer pubkey")?;
 
@@ -143,16 +163,50 @@ impl GiverCmd {
         }
         .build()?;
 
-        write_state(&account, &state)
+        write_state(&account, &state, "giver_state.boc")
     }
 }
 
-fn write_state(account: &HashBytes, state: &Account) -> Result<()> {
+fn require_legacy_choice(allowed: bool, binary: &str) -> Result<()> {
+    anyhow::ensure!(
+        allowed,
+        "{binary} has no in-tree source; pass --allow-legacy to select it"
+    );
+    Ok(())
+}
+
+fn write_state(account: &HashBytes, state: &Account, binary: &str) -> Result<()> {
+    if let AccountState::Active(init) = &state.state
+        && let Some(code) = &init.code
+    {
+        eprintln!(
+            "notice: selected legacy {binary} (code root {})",
+            code.repr_hash()
+        );
+    }
     let res = serde_json::json!({
         "account": account.to_string(),
         "boc": BocRepr::encode_base64(OptionalAccount(Some(state.clone())))?,
     });
     print_json(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_account_generation_requires_opt_in() {
+        for binary in [
+            "ever_wallet_code.boc",
+            "safe_multisig_code.boc",
+            "setcode_multisig_code.boc",
+            "giver_state.boc",
+        ] {
+            assert!(require_legacy_choice(false, binary).is_err());
+            assert!(require_legacy_choice(true, binary).is_ok());
+        }
+    }
 }
 
 struct WalletBuilder {

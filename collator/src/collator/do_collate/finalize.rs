@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use parking_lot::Mutex;
 use rayon::iter::{IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
 use tycho_block_util::archive::WithArchiveData;
 use tycho_block_util::block::{BlockStuff, shard_ident_at_depth};
@@ -37,6 +38,7 @@ use crate::collator::types::{
     AccountExistence, BlockCollationData, BlockSerializerCache, ExecuteResult, FinalizeBlockResult,
     FinalizeMessagesReaderResult, FinalizeMetrics, PreparedInMsg, PreparedOutMsg, PublicLibsDiff,
 };
+use crate::config_admission::validate_config_candidate;
 use crate::internal_queue::types::diff::DiffZone;
 use crate::internal_queue::types::message::EnqueuedMessage;
 use crate::mempool::MempoolAnchorId;
@@ -48,6 +50,119 @@ use crate::types::{
     ShardDescriptionShortExt, ShardHashesExt,
 };
 use crate::utils::block::detect_top_processed_to_anchor;
+
+static CONFIG_ADMISSION_CACHE: OnceLock<Mutex<ConfigAdmissionCache>> = OnceLock::new();
+static MALFORMED_CONFIG_DATA: OnceLock<Mutex<HashSet<HashBytes>>> = OnceLock::new();
+
+pub(super) fn parse_config_account_data(data: &Cell) -> Option<BlockchainConfigParams> {
+    let rejected = MALFORMED_CONFIG_DATA.get_or_init(|| Mutex::new(HashSet::new()));
+    let hash = *data.repr_hash();
+    if rejected.lock().contains(&hash) {
+        return None;
+    }
+    match data.parse::<BlockchainConfigParams>() {
+        Ok(params) => Some(params),
+        Err(error) => {
+            if rejected.lock().insert(hash) {
+                tracing::warn!(target: tracing_targets::COLLATOR,
+                    "rejecting malformed config contract data: {error:#}");
+            }
+            None
+        }
+    }
+}
+
+fn config_root_hash(config: &BlockchainConfig) -> HashBytes {
+    config
+        .params
+        .as_dict()
+        .root()
+        .as_ref()
+        .map_or(HashBytes::ZERO, |root| *root.repr_hash())
+}
+
+#[cfg(test)]
+pub(super) fn admission_validation_count(
+    previous: &BlockchainConfig,
+    candidate: &BlockchainConfig,
+) -> usize {
+    CONFIG_ADMISSION_CACHE
+        .get()
+        .and_then(|cache| {
+            cache
+                .lock()
+                .validation_counts
+                .get(&(config_root_hash(candidate), config_root_hash(previous)))
+                .copied()
+        })
+        .unwrap_or(0)
+}
+
+pub(crate) fn admit_config(
+    previous: &BlockchainConfig,
+    candidate: Option<BlockchainConfig>,
+    block_unixtime: u32,
+) -> (BlockchainConfig, bool) {
+    let Some(candidate) = candidate else {
+        return (previous.clone(), false);
+    };
+    if &candidate == previous {
+        return (candidate, false);
+    }
+
+    // The config contract has a tock in every masterchain block. Cache the
+    // predicate for unchanged account data, including the previous mandatory
+    // list on which the transition rule depends. This cache never affects the
+    // block's deterministic contents and is rebuilt after restart.
+    let cache = CONFIG_ADMISSION_CACHE.get_or_init(|| Mutex::new(ConfigAdmissionCache::default()));
+    let candidate_hash = config_root_hash(&candidate);
+    let previous_hash = config_root_hash(previous);
+    let key = (candidate_hash, previous_hash);
+    let admission = {
+        let mut cache = cache.lock();
+        if let Some(result) = cache.outcomes.get(&key) {
+            result.clone()
+        } else {
+            let result = validate_config_candidate(&candidate, Some(previous), block_unixtime)
+                .map_err(|error| format!("{error:#}"));
+            cache.outcomes.insert(key, result.clone());
+            cache.record_validation(key);
+            result
+        }
+    };
+    match admission {
+        Ok(()) => (candidate, true),
+        Err(error) => {
+            if cache.lock().logged_rejections.insert(candidate_hash) {
+                tracing::warn!(target: tracing_targets::COLLATOR,
+                    "rejecting config contract update: {error}");
+            } else {
+                tracing::debug!(target: tracing_targets::COLLATOR,
+                    "config contract candidate remains rejected: {candidate_hash}");
+            }
+            (previous.clone(), false)
+        }
+    }
+}
+
+#[derive(Default)]
+struct ConfigAdmissionCache {
+    outcomes: HashMap<(HashBytes, HashBytes), std::result::Result<(), String>>,
+    logged_rejections: HashSet<HashBytes>,
+    #[cfg(test)]
+    validation_counts: HashMap<(HashBytes, HashBytes), usize>,
+}
+
+impl ConfigAdmissionCache {
+    #[cfg(test)]
+    fn record_validation(&mut self, key: (HashBytes, HashBytes)) {
+        *self.validation_counts.entry(key).or_default() += 1;
+    }
+
+    #[cfg(not(test))]
+    #[expect(clippy::unused_self, reason = "matches the test-only cache interface")]
+    fn record_validation(&mut self, _key: (HashBytes, HashBytes)) {}
+}
 
 pub struct FinalizeState {
     pub executor: MessagesExecutor,
@@ -792,31 +907,20 @@ impl Phase<FinalizeState> {
         ))
     }
 
-    fn create_mc_state_extra(
+    pub(super) fn create_mc_state_extra(
         collation_data: &mut BlockCollationData,
         processed_to_anchor: u32, // last processed to anchor in collated master block
         config_params: Option<BlockchainConfig>,
         prev_state: &ShardStateStuff,
         prev_processed_to_anchor: u32, // last processed to anchor in previous master block
-        collator_config: Arc<CollatorConfig>,
+        _collator_config: Arc<CollatorConfig>,
         zerostate_id: ZerostateId,
     ) -> Result<(McStateExtra, u32)> {
         // 1. update config params and detect key block
         let prev_state_extra = prev_state.state_extra()?;
         let prev_config = &prev_state_extra.config;
-        let (config, mut is_key_block) = if let Some(new_config) = config_params {
-            let is_key_block = &new_config != prev_config;
-
-            if is_key_block && collator_config.validate_config {
-                new_config
-                    .validate_params()
-                    .context("invalid blockchain config")?;
-            }
-
-            (new_config, is_key_block)
-        } else {
-            (prev_config.clone(), false)
-        };
+        let (config, mut is_key_block) =
+            admit_config(prev_config, config_params, collation_data.gen_utime);
 
         // 1.10. update genesis round and time from the mempool global config if present and higher
         let mut consensus_info = prev_state_extra.consensus_info;
@@ -1018,10 +1122,7 @@ impl Phase<FinalizeState> {
                             .load_account()
                             .context("failed to load account")?
                     {
-                        new_config_params = Some(
-                            data.parse::<BlockchainConfigParams>()
-                                .context("failed to parse config params")?,
-                        );
+                        new_config_params = parse_config_account_data(&data);
                     }
 
                     public_libraries_diff

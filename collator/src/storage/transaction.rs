@@ -197,14 +197,14 @@ impl InternalQueueTransaction {
                 shard_ident: range.shard_ident,
                 partition: range.partition,
                 max_message: range.from,
-                dest: RouterAddr::MIN,
+                dest: RouterAddr::STORAGE_KEY_MIN,
             };
 
             let end_stat_key = StatKey {
                 shard_ident: range.shard_ident,
                 partition: range.partition,
                 max_message: range.to,
-                dest: RouterAddr::MAX,
+                dest: RouterAddr::STORAGE_KEY_MAX,
             };
 
             delete_range(
