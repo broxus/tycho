@@ -1081,19 +1081,29 @@ mod tests {
 
     #[test]
     fn embedded_system_contract_code_matches_current_sources() {
+        let hashes: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../res/contract-code-hashes.json"
+        ))
+        .unwrap();
         let public_key = ed25519::PublicKey::from(&ed25519::SecretKey::from_bytes([0x42; 32]));
         let address = HashBytes([0x55; 32]);
 
         let config = build_config_account(&public_key, &address, Tokens::ZERO, None).unwrap();
         assert_eq!(
             account_code_hash(config).to_string(),
-            "b55457ad18b481406e71284e09b9c8cf908e6f0cc3014496cfce9472ef3dd904",
+            hashes["Config"]["code_root"].as_str().unwrap(),
         );
 
         let elector = build_elector_account(&address, Tokens::ZERO, None).unwrap();
         assert_eq!(
             account_code_hash(elector).to_string(),
-            "2d567e97c73b16ac9c533dc0d9d71dd13e78d4881358953d211103e397c146b2",
+            hashes["Elector"]["code_root"].as_str().unwrap(),
+        );
+
+        let slasher = Boc::decode(include_bytes!("../../../res/slasher_code.boc")).unwrap();
+        assert_eq!(
+            slasher.repr_hash().to_string(),
+            hashes["Slasher"]["code_root"].as_str().unwrap(),
         );
     }
 

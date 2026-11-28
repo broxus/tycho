@@ -50,6 +50,9 @@ jobs:
               - '**.proto'
             contracts:
               - 'contracts/**'
+              - 'cli/res/*_code.boc'
+              - 'cli/res/contract-code-hashes.json'
+              - 'scripts/build-contracts.sh'
             python:
               - '**.py'
 
@@ -179,6 +182,8 @@ jobs:
       - name: Install contracts dependencies
         run: yarn install --frozen-lockfile
         working-directory: contracts
+      - name: Verify embedded genesis contract code
+        run: scripts/build-contracts.sh --check
       - name: Run contracts tests
         run: yarn test
         working-directory: contracts

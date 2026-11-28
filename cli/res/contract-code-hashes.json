@@ -1,0 +1,18 @@
+{
+  "Config": {
+    "code_root": "af09e2e7eae6c9aefdf9a746cebce2916abc1bcc4de7b86d5c319bcd35133588",
+    "boc_sha256": "c7865f0b673c0b08979168511c516a26b40801e12380d7a31cb5cc79a7cc73aa"
+  },
+  "Elector": {
+    "code_root": "61a7c5e413a5f2d721b2aba7c25b348ac6540d16ad85bbbe30a0ac3aba8d887f",
+    "boc_sha256": "75ffaece7ba33ab65c2440443696d649dbfa6e981d24d96c357233883a0c966e"
+  },
+  "ElectorPoA": {
+    "code_root": "20c4ce8bae04079ced40e5382f0c4d420c9f3a1f36336cd58aafd8ef0967cd92",
+    "boc_sha256": "77d6e472efe89d03818ff3b5d7aedd9c5fb6cef4063c57e23409c5fd85dfe1f3"
+  },
+  "Slasher": {
+    "code_root": "40ded461b4341365063870246c486bdd33760dc61e96b98478308f7ef8b09369",
+    "boc_sha256": "3cb00789b11c75ad9989193037c80ec82575ba3e73c7c2bc02d499c7189c6826"
+  }
+}
