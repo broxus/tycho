@@ -178,6 +178,7 @@ impl Default for BanConfig {
     fn default() -> BanConfig {
         let half_hour = BanConfigDuration(Duration::from_mins(30));
         let day = BanConfigDuration(Duration::from_hours(24));
+        let two_minutes = BanConfigDuration(Duration::from_mins(2));
 
         let five_min_immediate = BanConfigValue {
             duration: BanConfigDuration(Duration::from_mins(5)),
@@ -191,8 +192,11 @@ impl Default for BanConfig {
         Self(FastHashMap::from_iter([
             // someone maybe runs an old and incompatible version of the node
             (EventTag::BadQuery, five_min_immediate),
+            (EventTag::QueryLimitReached, BanConfigValue {
+                duration: two_minutes,
+                toleration: None,
+            }),
             // serious
-            (EventTag::QueryLimitReached, day_immediate),
             (EventTag::PointIntegrityError, day_immediate),
             (EventTag::ReplacedPoint, day_immediate),
             (EventTag::IllFormedPoint, day_immediate),
@@ -222,6 +226,13 @@ mod test {
     #[test]
     pub fn validate_default() -> anyhow::Result<()> {
         JournalConfig::default().ttl.validate()?;
+        let bans = BanConfig::default();
+        assert_eq!(
+            bans.get(EventTag::QueryLimitReached).duration,
+            BanConfigDuration(Duration::from_mins(2))
+        );
+        assert_eq!(bans.get(EventTag::QueryLimitReached).toleration, None);
+        bans.validate()?;
         ModeratorConfig::default().validate()?;
         ModeratorConfig::test_default().validate()?;
         Ok(())
