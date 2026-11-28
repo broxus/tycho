@@ -587,8 +587,10 @@ fun syncElectionWithVset<T>(): bool {
     }
     val (cs, found) = data.pastElections.uDictGet(32, election.electAt);
     if (!found) {
-        // No election data in dictionary.
-        return false;
+        // A finished election's stake record was released without its set becoming active.
+        data.currentElection = null;
+        data.save();
+        return true;
     }
 
     // Get vset hash.

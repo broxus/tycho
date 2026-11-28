@@ -22,11 +22,13 @@ import { TychoExecutor, cryptoWithSignatureId } from "@tychosdk/emulator";
 
 import {
   ELECTOR_OP_UPGRADE_CODE,
+  ELECTOR_OP_RECOVER_STAKE,
   ELECTOR_OP_NEW_STAKE,
   ELECTOR_OP_CONFIRM_VSET,
   ELECTOR_OP_REJECT_VSET,
   ANSWER_TAG_STAKE_REJECTED,
   ANSWER_TAG_CODE_ACCEPTED,
+  ANSWER_TAG_STAKE_RECOVERED,
   Elector,
   ElectorData,
   ParticipantListExtended,
@@ -611,6 +613,100 @@ describe("Elector", () => {
       assert(elector.accountState?.type === "active");
       expect(elector.accountState.state.data).toEqualCell(electorDataCell);
     }
+  });
+
+  async function makeReleasedUnconfirmedElection(useRc2: boolean) {
+    if (useRc2) {
+      const [rc2Code] = Cell.fromBoc(fs.readFileSync(
+        path.join(__dirname, "../res/rc2_elector_code.boc")
+      ));
+      const state = elector.accountState;
+      assert(state?.type === "active");
+      await blockchain.setShardAccount(ELECTOR_ADDR, createShardAccount({
+        address: ELECTOR_ADDR, balance: toNano(500), code: rc2Code,
+        data: state.state.data!, workchain: -1,
+      }));
+    }
+    const validators = [0, 1, 2].map((i) =>
+      ValidatorAccount.makeStub(address(`-1:${`e${i}`.repeat(32)}`))
+    );
+    const stake = toNano(10000);
+    blockchain.now = time(timings.electedFor - timings.electionsBeginBefore + 1);
+    const electionId = await startElection({ blockchain, elector });
+    await sendStakes({ blockchain, elector, stake, validators,
+      electionId, count: 3, crypto });
+    blockchain.now = time(timings.electedFor - timings.electionsEndBefore + 1);
+    await finishElection({ blockchain, elector, electionId });
+    const finished = await getters(blockchain, elector).getData();
+    assert(finished?.currentElection?.finished);
+    const past = finished.pastElections.get(electionId);
+    assert(past);
+
+    // The elected set is never installed as current or next.
+    blockchain.now = past.unfreezeAt + 1;
+    for (let i = 0; i < 4; i++) {
+      await elector.runTickTock("tick");
+      if (!(await getters(blockchain, elector).getData())?.pastElections.has(electionId)) break;
+    }
+    const released = await getters(blockchain, elector).getData();
+    assert(released?.currentElection?.finished);
+    expect(released.pastElections.has(electionId)).toBe(false);
+    for (const validator of validators) {
+      expect(released.credits.get(bufferToBigInt(validator.address.hash))).toBe(stake);
+    }
+    return { electionId, validators, stake };
+  }
+
+  it("leaves a released election finished on the rc2 binary", async () => {
+    const { electionId } = await makeReleasedUnconfirmedElection(true);
+    for (let i = 0; i < 3; i++) await elector.runTickTock("tick");
+    const state = await getters(blockchain, elector).getData();
+    expect(state?.currentElection?.electAt).toBe(electionId);
+    expect(state?.currentElection?.finished).toBe(true);
+  });
+
+  it("clears a released election, allows stake recovery and confirms a new set", async () => {
+    const { electionId, validators, stake } = await makeReleasedUnconfirmedElection(false);
+    await elector.runTickTock("tick");
+    expect((await getters(blockchain, elector).getData())?.currentElection).toBeNull();
+
+    for (const validator of validators) {
+      const recovered = await elector.receiveMessage(simpleInternal({
+        src: validator.address, dest: ELECTOR_ADDR, value: toNano(1),
+        body: beginCell().storeUint(ELECTOR_OP_RECOVER_STAKE, 32)
+          .storeUint(1, 64).endCell(),
+      }));
+      expect(recovered.outMessages.get(0)?.body.beginParse().loadUint(32))
+        .toBe(ANSWER_TAG_STAKE_RECOVERED);
+    }
+    const afterRecovery = await getters(blockchain, elector).getData();
+    expect(afterRecovery?.credits.size).toBe(0);
+
+    const nextId = await startElection({ blockchain, elector });
+    expect(nextId).toBeGreaterThan(electionId);
+    await sendStakes({ blockchain, elector, stake, validators,
+      electionId: nextId, count: 3, crypto });
+    const open = await getters(blockchain, elector).getData();
+    assert(open?.currentElection);
+    blockchain.now = open.currentElection.electClose + 1;
+    const nextVset = await finishElection({ blockchain, elector, electionId: nextId });
+    await syncVset({ blockchain, elector, vset: nextVset, electionId: nextId });
+  });
+
+  it("resumes a stalled rc2 elector after an authorized code upgrade", async () => {
+    await makeReleasedUnconfirmedElection(true);
+    const tx = await elector.receiveMessage(simpleInternal({
+      src: CONFIG_ADDR, dest: ELECTOR_ADDR, value: toNano(1),
+      body: beginCell().storeUint(ELECTOR_OP_UPGRADE_CODE, 32)
+        .storeUint(1, 64).storeUint(0, 32).storeRef(code).endCell(),
+    }));
+    expect(tx.outMessages.get(0)?.body.beginParse().loadUint(32))
+      .toBe(ANSWER_TAG_CODE_ACCEPTED);
+    assert(elector.accountState?.type === "active");
+    expect(elector.accountState.state.code).toEqualCell(code);
+    await elector.runTickTock("tick");
+    expect((await getters(blockchain, elector).getData())?.currentElection).toBeNull();
+    await startElection({ blockchain, elector });
   });
 
   it("clears active id when current vset hash is absent from past elections", async () => {
