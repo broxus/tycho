@@ -930,6 +930,7 @@ Set blockchain config parameter
 * `--raw-value` — treat value as a raw base64-encoded BOC
 * `--rpc <RPC>` — RPC url
 * `--skip-admission-check` — Skip the node's configuration admission check (for emergency recovery)
+* `--allow-validator-set` — Allow a direct write of validator set parameters 32 through 37
 * `--ttl <TTL>` — message ttl
 
   Default value: `40`
@@ -1053,6 +1054,7 @@ Set blockchain config parameter
 * `--ttl <TTL>` — proposal TTL. Default: lower bound from the blockchain config
 * `--query-id <QUERY_ID>` — query ID. Default: current timestamp in milliseconds
 * `--skip-admission-check` — Skip the node's configuration admission check (for emergency recovery)
+* `--allow-validator-set` — Allow a direct write of validator set parameters 32 through 37
 
 
 
@@ -1075,6 +1077,7 @@ Remove a non-mandatory blockchain config parameter
 * `--ttl <TTL>` — proposal TTL. Default: lower bound from the blockchain config
 * `--query-id <QUERY_ID>` — query ID. Default: current timestamp in milliseconds
 * `--skip-admission-check` — Skip the node's configuration admission check (for emergency recovery)
+* `--allow-validator-set` — Allow a direct write of validator set parameters 32 through 37
 
 
 
@@ -1160,6 +1163,7 @@ Create proposal voting payload
 * `-r`, `--raw-key` — expect a raw key input (32 bytes)
 * `--query-id <QUERY_ID>` — query ID. Default: current timestamp in milliseconds
 * `--skip-admission-check` — Skip the node's configuration admission check (for emergency recovery)
+* `--allow-validator-set` — Allow a direct write of validator set parameters 32 through 37
 
 
 

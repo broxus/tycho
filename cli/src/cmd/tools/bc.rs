@@ -72,6 +72,19 @@ struct AdmissionArgs {
     /// Skip the node's configuration admission check (for emergency recovery).
     #[clap(long)]
     skip_admission_check: bool,
+
+    /// Allow a direct write of validator set parameters 32 through 37.
+    #[clap(long)]
+    allow_validator_set: bool,
+}
+
+fn refuse_direct_validator_set(param: i32, allowed: bool) -> Result<()> {
+    anyhow::ensure!(
+        allowed || !matches!(param, 32..=37),
+        "config param {param}: direct writes to validator set parameters 32 through 37 require --allow-validator-set; \
+         in v1.0.0 a set change while the previous switch is pending permanently stops every validator"
+    );
+    Ok(())
 }
 
 fn candidate_with_change(
@@ -245,6 +258,7 @@ impl SetParamCmd {
         let client = JrpcClient::new(self.rpc)?;
 
         let index = self.param as u32;
+        refuse_direct_validator_set(self.param, self.admission.allow_validator_set)?;
 
         let value = if self.raw_value {
             Boc::decode_base64(self.value).context("invalid param")?
@@ -608,9 +622,6 @@ struct CmdGenProposalArgs {
     /// query ID. Default: current timestamp in milliseconds
     #[clap(long)]
     query_id: Option<u64>,
-
-    #[clap(flatten)]
-    admission: AdmissionArgs,
 }
 
 #[allow(clippy::enum_variant_names)]
@@ -631,6 +642,9 @@ enum CmdGenProposalAction {
         /// do not require the exact value to be changed
         #[clap(long)]
         ignore_prev_value: bool,
+
+        #[clap(flatten)]
+        admission: AdmissionArgs,
 
         #[clap(flatten)]
         args: CmdGenProposalArgs,
@@ -690,12 +704,13 @@ impl CmdGenProposal {
         }
 
         let mut use_prev_value_hash = false;
-        let (param, value, args) = match self.action {
+        let (param, value, args, admission) = match self.action {
             CmdGenProposalAction::SetParam {
                 param,
                 value,
                 raw_value,
                 ignore_prev_value,
+                admission,
                 args,
             } => {
                 let index = param as u32;
@@ -711,12 +726,17 @@ impl CmdGenProposal {
                     Some(params.as_dict().get(index)?.context("invalid param")?)
                 };
                 use_prev_value_hash = !ignore_prev_value;
-                (param, value, args)
+                (param, value, args, Some(admission))
             }
             CmdGenProposalAction::SetMasterKey { pubkey, args } => {
                 let pubkey = parse_public_key(pubkey.as_bytes(), false)?;
                 let value = CellBuilder::build_from(HashBytes::wrap(pubkey.as_bytes()))?;
-                (ConfigContract::PARAM_IDX_OWN_PUBKEY, Some(value), args)
+                (
+                    ConfigContract::PARAM_IDX_OWN_PUBKEY,
+                    Some(value),
+                    args,
+                    None,
+                )
             }
             CmdGenProposalAction::SetElectorCode {
                 code_path,
@@ -724,7 +744,12 @@ impl CmdGenProposal {
                 args,
             } => {
                 let value = build_update_code_value("elector", code_path, upgrade_args)?;
-                (ConfigContract::PARAM_IDX_ELECTOR_CODE, Some(value), args)
+                (
+                    ConfigContract::PARAM_IDX_ELECTOR_CODE,
+                    Some(value),
+                    args,
+                    None,
+                )
             }
             CmdGenProposalAction::SetConfigCode {
                 code_path,
@@ -732,23 +757,32 @@ impl CmdGenProposal {
                 args,
             } => {
                 let value = build_update_code_value("config", code_path, upgrade_args)?;
-                (ConfigContract::PARAM_IDX_CONFIG_CODE, Some(value), args)
+                (
+                    ConfigContract::PARAM_IDX_CONFIG_CODE,
+                    Some(value),
+                    args,
+                    None,
+                )
             }
         };
         let index = param as u32;
+
+        if let Some(admission) = &admission {
+            refuse_direct_validator_set(param, admission.allow_validator_set)?;
+        }
 
         let client = JrpcClient::new(args.rpc)?;
 
         let config_account = get_config_account(&client).await?;
         let blockchain_config = ConfigContract(&config_account).make_blockchain_config()?;
-        if param >= 0 {
+        if let Some(admission) = admission {
             let active = client.get_config().await?.config;
             check_change(
                 &active,
                 &blockchain_config,
                 param,
                 value.clone(),
-                args.admission.skip_admission_check,
+                admission.skip_admission_check,
             )?;
         }
 
@@ -892,6 +926,7 @@ impl CmdGenProposalVote {
         };
 
         if proposal.param_idx >= 0 {
+            refuse_direct_validator_set(proposal.param_idx, self.admission.allow_validator_set)?;
             let stored = ConfigContract(&config_account).make_blockchain_config()?;
             check_change(
                 &blockchain_config,
@@ -1169,5 +1204,17 @@ mod tests {
         check_change(&active, &stored, 1, Some(original), false)?;
         check_change(&active, &stored, 1, Some(CellBuilder::new().build()?), true)?;
         Ok(())
+    }
+
+    #[test]
+    fn direct_validator_set_writes_require_separate_flag() {
+        for param in 32..=37 {
+            let error = refuse_direct_validator_set(param, false).unwrap_err();
+            assert!(error.to_string().contains("--allow-validator-set"));
+            assert!(error.to_string().contains("32 through 37"));
+            refuse_direct_validator_set(param, true).unwrap();
+        }
+        refuse_direct_validator_set(31, false).unwrap();
+        refuse_direct_validator_set(38, false).unwrap();
     }
 }
