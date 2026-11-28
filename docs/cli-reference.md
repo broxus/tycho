@@ -54,6 +54,7 @@ This document contains the help content for the `tycho` command-line program.
 * [`tycho tool gen-account giver`↴](#tycho-tool-gen-account-giver)
 * [`tycho tool bc`↴](#tycho-tool-bc)
 * [`tycho tool bc get-param`↴](#tycho-tool-bc-get-param)
+* [`tycho tool bc check-config`↴](#tycho-tool-bc-check-config)
 * [`tycho tool bc set-param`↴](#tycho-tool-bc-set-param)
 * [`tycho tool bc set-master-key`↴](#tycho-tool-bc-set-master-key)
 * [`tycho tool bc set-elector-code`↴](#tycho-tool-bc-set-elector-code)
@@ -869,6 +870,7 @@ Blockchain stuff
 ###### **Subcommands:**
 
 * `get-param` — Get blockchain config parameter
+* `check-config` — Check the config contract's stored dictionary against the node's active config
 * `set-param` — Set blockchain config parameter
 * `set-master-key` — Set blockchain config key
 * `set-elector-code` — Set elector contract code
@@ -893,6 +895,22 @@ Get blockchain config parameter
 
 * `--raw-value` — show value as a raw base64-encoded BOC
 * `--rpc <RPC>` — RPC url
+
+
+
+## `tycho tool bc check-config`
+
+Check the config contract's stored dictionary against the node's active config
+
+**Usage:** `tycho tool bc check-config --rpc <RPC>`
+
+###### **Options:**
+
+* `--rpc <RPC>` — RPC url
+
+Prints whether the dictionaries match, each differing parameter with active and
+stored BOC values and hashes, and the node admission verdict. Exits nonzero if
+the stored dictionary is rejected.
 
 
 

@@ -41,6 +41,7 @@ impl Cmd {
             .block_on(signal::run_or_terminate(async move {
                 match self.cmd {
                     SubCmd::GetParam(cmd) => cmd.run().await,
+                    SubCmd::CheckConfig(cmd) => cmd.run().await,
                     SubCmd::SetParam(cmd) => cmd.run().await,
                     SubCmd::SetMasterKey(cmd) => cmd.run().await,
                     SubCmd::SetElectorCode(cmd) => cmd.run().await,
@@ -56,6 +57,7 @@ impl Cmd {
 #[derive(clap::Parser)]
 enum SubCmd {
     GetParam(GetParamCmd),
+    CheckConfig(CheckConfigCmd),
     SetParam(SetParamCmd),
     SetMasterKey(SetMasterKeyCmd),
     SetElectorCode(SetElectorCode),
@@ -124,6 +126,50 @@ async fn load_config_pair(client: &JrpcClient) -> Result<(BlockchainConfig, Bloc
         .expect_existing()?;
     let stored = ConfigContract(&account).make_blockchain_config()?;
     Ok((active, stored))
+}
+
+/// Check the config contract's stored dictionary against the node's active config.
+#[derive(clap::Parser)]
+struct CheckConfigCmd {
+    #[clap(long)]
+    rpc: Url,
+}
+
+impl CheckConfigCmd {
+    async fn run(self) -> Result<()> {
+        let client = JrpcClient::new(self.rpc)?;
+        let (active, stored) = load_config_pair(&client).await?;
+        let mut indices = BTreeSet::new();
+        for item in active.params.as_dict().iter() {
+            indices.insert(item?.0);
+        }
+        for item in stored.params.as_dict().iter() {
+            indices.insert(item?.0);
+        }
+        let mut differing = Vec::new();
+        for index in indices {
+            let active_value = active.params.get_raw_cell(index)?;
+            let stored_value = stored.params.get_raw_cell(index)?;
+            if active_value != stored_value {
+                differing.push(serde_json::json!({
+                    "param": index,
+                    "active_hash": active_value.as_ref().map(|cell| cell.repr_hash()),
+                    "stored_hash": stored_value.as_ref().map(|cell| cell.repr_hash()),
+                    "active_value": active_value.as_ref().map(Boc::encode_base64),
+                    "stored_value": stored_value.as_ref().map(Boc::encode_base64),
+                }));
+            }
+        }
+        let verdict = validate_config_candidate(&stored, Some(&active), now_sec())
+            .map_err(|error| format!("{error:#}"));
+        print_json(serde_json::json!({
+            "equals_active": differing.is_empty(),
+            "differences": differing,
+            "admission": match &verdict { Ok(()) => "accepted", Err(_) => "rejected" },
+            "reason": verdict.as_ref().err(),
+        }))?;
+        verdict.map_err(anyhow::Error::msg)
+    }
 }
 
 /// Get blockchain config parameter
