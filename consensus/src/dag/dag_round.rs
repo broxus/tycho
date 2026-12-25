@@ -17,6 +17,7 @@ use crate::models::{Digest, PeerCount, Point, PointRestore, Round, WeakCert};
 use crate::storage::MempoolStore;
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Default))]
 /// Allows memory allocated by DAG to be freed
 pub struct WeakDagRound(Weak<DagRoundInner>);
 

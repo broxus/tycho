@@ -994,6 +994,17 @@ impl<'a> BasicVerifierInner<'a> {
     }
 }
 
+/// Order in which a point was resolved at its DAG location
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedOrd {
+    /// The first one, before the location was closed for signing
+    First,
+    /// Another version of the point was resolved earlier
+    Alt,
+    /// The first valid one, but the location was already closed for signing
+    Late,
+}
+
 impl ValidateCtx {
     const KIND: &'static str = "kind";
 
@@ -1010,12 +1021,12 @@ impl ValidateCtx {
         metrics::counter!("tycho_mempool_points_verify_err", Self::KIND => label).increment(1);
     }
 
-    pub fn resolved(dag_point: &DagPoint) {
+    pub fn resolved(dag_point: &DagPoint, ord: ResolvedOrd) {
         const ORD: &str = "ord";
-        let ord = if dag_point.is_first_resolved() {
-            "first"
-        } else {
-            "alt"
+        let ord = match ord {
+            ResolvedOrd::First => "first",
+            ResolvedOrd::Alt => "alt",
+            ResolvedOrd::Late => "late",
         };
         let kind = match dag_point {
             DagPoint::NotFound(_) => "not_found",
