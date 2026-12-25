@@ -3394,6 +3394,16 @@ def mempool_engine() -> RowPanel:
         ),
         create_counter_panel(
             expr_sum_increase(
+                "tycho_mempool_points_resolved_ok",
+                label_selectors=['ord="late"'],
+                range_selector="$__interval",
+                by_labels=["instance"],
+            ),
+            "Engine: late valid points resolved (total at moment)",
+            legend_format="{{instance}}",
+        ),
+        create_counter_panel(
+            expr_sum_increase(
                 "tycho_mempool_points_resolved_err",
                 label_selectors=['ord="alt"'],
                 range_selector="$__interval",

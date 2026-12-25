@@ -5,8 +5,8 @@ use std::sync::{Arc, OnceLock};
 use futures_util::FutureExt;
 use tycho_crypto::ed25519::KeyPair;
 
-use crate::dag::WeakDagRound;
 use crate::dag::dag_point_future::DagPointFuture;
+use crate::dag::{ResolvedOrd, WeakDagRound};
 use crate::dyn_event;
 use crate::effects::{AltFmt, AltFormat, ValidateCtx};
 use crate::engine::MempoolConfig;
@@ -260,7 +260,7 @@ impl InclusionState {
                 resolved.alt(),
             )
         }
-        ValidateCtx::resolved(dag_point); // meter after checks
+        ValidateCtx::resolved(dag_point, self.resolved_ord(dag_point)); // meter after checks
 
         // first valid
 
@@ -303,6 +303,20 @@ impl InclusionState {
             first_valid = debug(self.0.valid.alt()),
             "point resolved",
         );
+    }
+
+    /// In which order the point was resolved, only for metrics
+    fn resolved_ord(&self, dag_point: &DagPoint) -> ResolvedOrd {
+        if dag_point.is_first_resolved() {
+            return ResolvedOrd::First;
+        }
+        let is_closed = matches!(self.0.resolved.get(), Some(FirstResolved::Closed));
+        // only the first valid point is just late, any next one is a fork even at closed location
+        if is_closed && dag_point.valid().is_some_and(|v| v.is_first_valid()) {
+            ResolvedOrd::Late
+        } else {
+            ResolvedOrd::Alt
+        }
     }
 
     /// `None` if not yet defined, `Some::<Result>` is irreversible
@@ -483,5 +497,67 @@ impl Debug for AltFmt<'_, DagLocation> {
             };
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use tycho_network::PeerId;
+
+    use super::*;
+    use crate::models::point_status::PointStatusValid;
+    use crate::models::{AnchorLink, Cert, Point, PointData, PointRole};
+    use crate::test_utils::default_test_config;
+
+    #[test]
+    fn resolved_ord_open_location() {
+        let state = InclusionState::new(WeakDagRound::default());
+
+        assert_eq!(resolve_valid(&state), ResolvedOrd::First);
+        assert_eq!(resolve_valid(&state), ResolvedOrd::Alt);
+
+        // closing does not affect already resolved location
+        state.get_or_reject().map(|_| ()).expect_err("not signed");
+        assert_eq!(resolve_valid(&state), ResolvedOrd::Alt);
+    }
+
+    #[test]
+    fn resolved_ord_closed_location() {
+        let state = InclusionState::new(WeakDagRound::default());
+        state.get_or_reject().map(|_| ()).expect_err("must close");
+
+        assert_eq!(resolve_valid(&state), ResolvedOrd::Late);
+        assert_eq!(resolve_valid(&state), ResolvedOrd::Alt);
+    }
+
+    /// Every call resolves a new version of the point
+    fn resolve_valid(state: &InclusionState) -> ResolvedOrd {
+        let conf = default_test_config().conf;
+        let key_pair = rand::random::<KeyPair>();
+        let now = UnixTime::now();
+
+        let point = Point::new(
+            &key_pair,
+            PeerId::from(key_pair.public_key),
+            Round(5),
+            Default::default(),
+            PointData {
+                includes: Default::default(),
+                witness: Default::default(),
+                evidence: Default::default(),
+                anchor_proof: AnchorLink::random(),
+                anchor_trigger: AnchorLink::random(),
+                role: PointRole::Regular,
+                time: now,
+                anchor_time: now,
+            },
+            &conf,
+        );
+
+        let mut status = PointStatusValid::default();
+        state.acquire(point.info().id(), &mut status);
+        let dag_point = DagPoint::new_valid(point.info().clone(), Cert::default(), &status);
+        state.resolve(&dag_point);
+        state.resolved_ord(&dag_point)
     }
 }
